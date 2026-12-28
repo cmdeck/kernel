@@ -1,6 +1,6 @@
 #pragma once
 #include "cmdeck/abi/prelude.h"
-#include "cmdeck/abi/kabi.h"
+#include "cmdeck/abi/driver_abi.h"
 
 #include "cmdeck/kernel/acpi.h"
 #include "cmdeck/kernel/audio_hal.h"
@@ -105,7 +105,7 @@ public:
     [[nodiscard]] bool is_initialized() const noexcept { return m_initialized; }
     [[nodiscard]] const DeviceManagerConfig& config() const noexcept { return m_cfg; }
     [[nodiscard]] PageBitmapAllocator* pages() const noexcept { return m_pages; }
-    [[nodiscard]] const CmdeckKernelApi& kernel_api() const noexcept { return m_kabi; }
+    [[nodiscard]] const CmdeckKernelApi& kernel_api() const noexcept { return m_driver_abi; }
     [[nodiscard]] const PcieBus& pcie_bus() const noexcept { return m_pci; }
     [[nodiscard]] PcieBus& pcie_bus() noexcept { return m_pci; }
     [[nodiscard]] bool is_pcie_ready() const noexcept { return m_pci_ok; }
@@ -181,7 +181,7 @@ public:
     void start_network_async(StringRef cmdline, u32 dhcp_timeout_ms = 2500u) noexcept;
     [[nodiscard]] Error reconfigure_network_ipv4(StringRef ip_cidr_or_dhcp, u32 dhcp_timeout_ms = 2500u) noexcept;
 
-    // --- Custom KABI service bus (for driver <-> driver / .kmod registration) ---
+    // --- Custom driver ABI service bus (for driver <-> driver / .kmod registration) ---
     [[nodiscard]] Error register_service(StringRef name, void* ptr) noexcept;
     [[nodiscard]] void* query_service(StringRef name) const noexcept;
 
@@ -207,7 +207,7 @@ private:
     bool m_initialized = false;
     DeviceManagerConfig m_cfg{};
     PageBitmapAllocator* m_pages = nullptr;
-    CmdeckKernelApi m_kabi{};
+    CmdeckKernelApi m_driver_abi{};
 
     bool m_has_fb = false;
     FramebufferInfo m_fb{};

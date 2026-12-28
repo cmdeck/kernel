@@ -194,11 +194,11 @@ void* kmod_find_kernel_symbol(StringRef name) noexcept {
 
 namespace {
 
-using KmodInitFiniFn = void (CMDECK_KABI*)();
-using KmodDtorFn = void (CMDECK_KABI*)(void*);
-using KmodDescriptorFn = const CmdeckDriverDescriptor* (CMDECK_KABI*)() noexcept;
-using KmodEntryInitFn = i32 (CMDECK_KABI*)(const CmdeckKernelApi* api) noexcept;
-using KmodEntryExitFn = void (CMDECK_KABI*)(const CmdeckKernelApi* api) noexcept;
+using KmodInitFiniFn = void (CMDECK_ABI*)();
+using KmodDtorFn = void (CMDECK_ABI*)(void*);
+using KmodDescriptorFn = const CmdeckDriverDescriptor* (CMDECK_ABI*)() noexcept;
+using KmodEntryInitFn = i32 (CMDECK_ABI*)(const CmdeckKernelApi* api) noexcept;
+using KmodEntryExitFn = void (CMDECK_ABI*)(const CmdeckKernelApi* api) noexcept;
 
 struct KmodAtexitEntry {
     KmodDtorFn fn = nullptr;
@@ -247,47 +247,47 @@ struct KmodLifecycleGuard {
     KmodLifecycleGuard& operator=(const KmodLifecycleGuard&) = delete;
 };
 
-// Built-in kernel export wrappers using CMDECK_KABI (sysv_abi on x86_64).
-CMDECK_KABI void kmod_exp_console_write(const char* ptr, usize len) noexcept {
+// Built-in kernel export wrappers using CMDECK_ABI (sysv_abi on x86_64).
+CMDECK_ABI void kmod_exp_console_write(const char* ptr, usize len) noexcept {
     if (ptr && len > 0u) {
         console_write(StringRef(ptr, len));
     }
 }
 
-CMDECK_KABI void* kmod_exp_alloc(usize size, usize align) noexcept {
+CMDECK_ABI void* kmod_exp_alloc(usize size, usize align) noexcept {
     return default_allocator()->try_alloc_bytes(size, align);
 }
 
-CMDECK_KABI void kmod_exp_free(void* ptr, usize size, usize align) noexcept {
+CMDECK_ABI void kmod_exp_free(void* ptr, usize size, usize align) noexcept {
     if (ptr && size > 0u) {
         default_allocator()->free_bytes(ptr, size, align);
     }
 }
 
-CMDECK_KABI u64 kmod_exp_monotonic_ns() noexcept {
+CMDECK_ABI u64 kmod_exp_monotonic_ns() noexcept {
     return monotonic_ns();
 }
 
-CMDECK_KABI void* kmod_exp_memcpy(void* dst, const void* src, usize n) noexcept {
+CMDECK_ABI void* kmod_exp_memcpy(void* dst, const void* src, usize n) noexcept {
     mem_copy(dst, src, n);
     return dst;
 }
 
-CMDECK_KABI void* kmod_exp_memmove(void* dst, const void* src, usize n) noexcept {
+CMDECK_ABI void* kmod_exp_memmove(void* dst, const void* src, usize n) noexcept {
     mem_move(dst, src, n);
     return dst;
 }
 
-CMDECK_KABI void* kmod_exp_memset(void* dst, i32 val, usize n) noexcept {
+CMDECK_ABI void* kmod_exp_memset(void* dst, i32 val, usize n) noexcept {
     mem_set(dst, val, n);
     return dst;
 }
 
-CMDECK_KABI i32 kmod_exp_memcmp(const void* a, const void* b, usize n) noexcept {
+CMDECK_ABI i32 kmod_exp_memcmp(const void* a, const void* b, usize n) noexcept {
     return mem_cmp(a, b, n);
 }
 
-CMDECK_KABI usize kmod_exp_strlen(const char* s) noexcept {
+CMDECK_ABI usize kmod_exp_strlen(const char* s) noexcept {
     if (!s) return 0u;
     usize len = 0u;
     while (s[len] != '\0') ++len;
@@ -301,7 +301,7 @@ template <typename Fn>
     return out;
 }
 
-CMDECK_KABI i32 kmod_exp_cxa_atexit(KmodDtorFn dtor, void* arg, void* dso_handle) noexcept {
+CMDECK_ABI i32 kmod_exp_cxa_atexit(KmodDtorFn dtor, void* arg, void* dso_handle) noexcept {
     if (!dtor) return -1;
     const u64 dso_va = as<u64>(reinterpret_cast<usize>(dso_handle));
     const u64 dtor_va = as<u64>(reinterpret_cast<usize>(fn_to_void(dtor)));
@@ -611,15 +611,15 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
         g_initializing_mod = nullptr;
     }
 
-    // 10. Query CMDECK_KABI driver descriptor & invoke cmdeck_kmod_init(&api) when exported.
+    // 10. Query CMDECK_ABI driver descriptor & invoke cmdeck_kmod_init(&api) when exported.
     if (void* desc_sym = lookup_elf64_export_symbol(mod->img, mod->load_bias, "cmdeck_kmod_descriptor", map_vaddr)) {
         KmodDescriptorFn desc_fn = nullptr;
         mem_copy(&desc_fn, &desc_sym, sizeof(desc_fn));
         if (desc_fn) {
             if (const CmdeckDriverDescriptor* desc = desc_fn()) {
-                if (desc->kabi_version != kCmdeckKabiVersion) {
+                if (desc->abi_version != kCmdeckDriverAbiVersion) {
                     unmap_and_free_module(*mod);
-                    return Error{ErrorCode::NotSupported, as<i32>(desc->kabi_version)};
+                    return Error{ErrorCode::NotSupported, as<i32>(desc->abi_version)};
                 }
                 if (desc->name) {
                     mod->mod_name.assign(StringRef(desc->name));
@@ -714,7 +714,7 @@ void kmod_unload(void* handle) noexcept {
         }
     }
 
-    // Invoke CMDECK_KABI exit hook before tearing down module state.
+    // Invoke CMDECK_ABI exit hook before tearing down module state.
     if (mod->exit_fn) {
         KmodEntryExitFn exit_fn = mod->exit_fn;
         mod->exit_fn = nullptr;

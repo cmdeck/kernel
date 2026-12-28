@@ -1,6 +1,6 @@
 #pragma once
 #include "cmdeck/abi/prelude.h"
-#include "cmdeck/abi/kabi.h"
+#include "cmdeck/abi/driver_abi.h"
 #include "keel/ref.h"
 #include "keel/static_array.h"
 #include "keel/string.h"
@@ -14,7 +14,7 @@ public:
     DriverRegistry() noexcept = default;
 
     [[nodiscard]] Error register_driver(const CmdeckDriverDescriptor& desc) noexcept {
-        if (desc.kabi_version != kCmdeckKabiVersion || !desc.name || !desc.probe) {
+        if (desc.abi_version != kCmdeckDriverAbiVersion || !desc.name || !desc.probe) {
             return Error{ErrorCode::InvalidArgument, 0};
         }
         for (usize i = 0u; i < m_count; ++i) {

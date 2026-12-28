@@ -2,6 +2,7 @@
 #include "cmdeck/kernel/cpu.h"
 #include "cmdeck/kernel/irq.h"
 #include "cmdeck/kernel/mmu.h"
+#include "cmdeck/kernel/process.h"
 #include "cmdeck/kernel/sched.h"
 #include "cmdeck/abi/syscall_abi.h"
 #include "keel/core.h"

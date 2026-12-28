@@ -1,6 +1,7 @@
+#include "cmdeck/abi/abi.h"
+#include "cmdeck/abi/driver_abi.h"
 #include "cmdeck/abi/extensions.h"
 #include "cmdeck/abi/ipc_abi.h"
-#include "cmdeck/abi/kabi.h"
 #include "cmdeck/abi/syscall_abi.h"
 #include "cmdeck/kernel/block_cache.h"
 #include "cmdeck/kernel/block_device.h"
@@ -37,12 +38,12 @@ i32 g_probe_order = 0;
 i32 g_probe_a_seq = 0;
 i32 g_probe_b_seq = 0;
 
-CMDECK_KABI i32 probe_a(const CmdeckKernelApi*) noexcept {
+CMDECK_ABI i32 probe_a(const CmdeckKernelApi*) noexcept {
     g_probe_a_seq = ++g_probe_order;
     return 0;
 }
 
-CMDECK_KABI i32 probe_b(const CmdeckKernelApi*) noexcept {
+CMDECK_ABI i32 probe_b(const CmdeckKernelApi*) noexcept {
     g_probe_b_seq = ++g_probe_order;
     return 0;
 }
@@ -83,8 +84,8 @@ keel::i32 main() {
 
     // 3. DriverRegistry priority sorting & two-phase probe_range.
     DriverRegistry reg{};
-    const CmdeckDriverDescriptor desc_b{kCmdeckKabiVersion, to_underlying(DriverClass::Net), 50u, "b", &probe_b, nullptr};
-    const CmdeckDriverDescriptor desc_a{kCmdeckKabiVersion, to_underlying(DriverClass::Bus), 10u, "a", &probe_a, nullptr};
+    const CmdeckDriverDescriptor desc_b{kCmdeckDriverAbiVersion, to_underlying(DriverClass::Net), 50u, "b", &probe_b, nullptr};
+    const CmdeckDriverDescriptor desc_a{kCmdeckDriverAbiVersion, to_underlying(DriverClass::Bus), 10u, "a", &probe_a, nullptr};
     st.check(reg.register_driver(desc_b).is_ok(), "reg.add_b");
     st.check(reg.register_driver(desc_a).is_ok(), "reg.add_a");
     CmdeckKernelApi api{};

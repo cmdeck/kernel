@@ -1,6 +1,6 @@
 #pragma once
 #include "cmdeck/abi/prelude.h"
-#include "cmdeck/abi/kabi.h"
+#include "cmdeck/abi/driver_abi.h"
 
 #include "keel/array.h"
 #include "cmdeck/kernel/page_alloc.h"
@@ -67,7 +67,7 @@ void kmod_clear_trusted_keys() noexcept;
 [[nodiscard]] void* kmod_find_kernel_symbol(StringRef name) noexcept;
 
 #if defined(KEEL_FREESTANDING)
-// Initializes the kernel module loader and registers built-in CMDECK_KABI runtime exports.
+// Initializes the kernel module loader and registers built-in CMDECK_ABI runtime exports.
 void kmod_init(PageBitmapAllocator& pages) noexcept;
 void kmod_set_kernel_api(const CmdeckKernelApi* api) noexcept;
 

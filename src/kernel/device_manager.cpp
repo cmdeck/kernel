@@ -41,7 +41,7 @@ void x86_64_boot_breadcrumb(StringRef label) noexcept;
 
 namespace {
 
-constinit DeviceManager* g_kabi_dm = nullptr;
+constinit DeviceManager* g_abi_dm = nullptr;
 
 [[nodiscard]] bool is_all_zero_bytes(ByteRef buf) noexcept {
     for (usize i = 0u; i < buf.size(); ++i) {
@@ -122,28 +122,28 @@ constinit DeviceManager* g_kabi_dm = nullptr;
 }
 
 // ============================================================================
-// CMDECK_KABI Trampolines (sysv_abi on x86_64)
+// CMDECK_ABI Trampolines (sysv_abi on x86_64)
 // ============================================================================
 
-CMDECK_KABI void kabi_log_write(const char* ptr, usize len) noexcept {
+CMDECK_ABI void abi_log_write(const char* ptr, usize len) noexcept {
     if (ptr && len > 0u) console_write(StringRef(ptr, len));
 }
 
-CMDECK_KABI u64 kabi_monotonic_ns() noexcept { return monotonic_ns(); }
-CMDECK_KABI void kabi_sleep_us(u32 us) noexcept { sleep_us(us); }
+CMDECK_ABI u64 abi_monotonic_ns() noexcept { return monotonic_ns(); }
+CMDECK_ABI void abi_sleep_us(u32 us) noexcept { sleep_us(us); }
 
-CMDECK_KABI void* kabi_alloc_heap(usize size, usize align) noexcept {
+CMDECK_ABI void* abi_alloc_heap(usize size, usize align) noexcept {
     return default_allocator()->try_alloc_bytes(size, align);
 }
 
-CMDECK_KABI void kabi_free_heap(void* ptr, usize size, usize align) noexcept {
+CMDECK_ABI void abi_free_heap(void* ptr, usize size, usize align) noexcept {
     if (ptr && size > 0u) default_allocator()->free_bytes(ptr, size, align);
 }
 
-CMDECK_KABI i32 kabi_alloc_dma_pages(usize pages, u8 dma32_only, u64* out_phys, void** out_virt) noexcept {
-    if (!g_kabi_dm || !g_kabi_dm->pages() || pages == 0u || !out_phys || !out_virt) return -1;
+CMDECK_ABI i32 abi_alloc_dma_pages(usize pages, u8 dma32_only, u64* out_phys, void** out_virt) noexcept {
+    if (!g_abi_dm || !g_abi_dm->pages() || pages == 0u || !out_phys || !out_virt) return -1;
     const u64 max_phys = (dma32_only != 0u) ? 0xFFFFFFFFULL : Limits<u64>::kMax;
-    const u64 phys = g_kabi_dm->pages()->alloc_pages(pages, 1u, max_phys);
+    const u64 phys = g_abi_dm->pages()->alloc_pages(pages, 1u, max_phys);
     if (phys == 0u) return -as<i32>(to_underlying(ErrorCode::OutOfRange));
     *out_phys = phys;
     *out_virt = phys_to_virt(phys);
@@ -151,31 +151,31 @@ CMDECK_KABI i32 kabi_alloc_dma_pages(usize pages, u8 dma32_only, u64* out_phys, 
     return 0;
 }
 
-CMDECK_KABI void kabi_free_dma_pages(u64 phys, void* virt, usize pages) noexcept {
+CMDECK_ABI void abi_free_dma_pages(u64 phys, void* virt, usize pages) noexcept {
     keel::discard(virt);
-    if (!g_kabi_dm || !g_kabi_dm->pages() || phys == 0u || pages == 0u) return;
-    keel::discard(g_kabi_dm->pages()->free_pages(phys, pages));
+    if (!g_abi_dm || !g_abi_dm->pages() || phys == 0u || pages == 0u) return;
+    keel::discard(g_abi_dm->pages()->free_pages(phys, pages));
 }
 
-CMDECK_KABI void* kabi_map_mmio(u64 phys, usize bytes) noexcept {
+CMDECK_ABI void* abi_map_mmio(u64 phys, usize bytes) noexcept {
     auto r = mmu_map_mmio(phys, bytes);
     return r.is_ok() ? r.value() : nullptr;
 }
 
-CMDECK_KABI void kabi_unmap_mmio(void* virt, usize bytes) noexcept {
+CMDECK_ABI void abi_unmap_mmio(void* virt, usize bytes) noexcept {
     if (virt && bytes > 0u) mmu_unmap_mmio(virt, bytes);
 }
 
-CMDECK_KABI void* kabi_map_wc(u64 phys, usize bytes) noexcept {
+CMDECK_ABI void* abi_map_wc(u64 phys, usize bytes) noexcept {
     auto r = mmu_map_wc(phys, bytes);
     return r.is_ok() ? r.value() : nullptr;
 }
 
-CMDECK_KABI void kabi_unmap_wc(void* virt, usize bytes) noexcept {
+CMDECK_ABI void abi_unmap_wc(void* virt, usize bytes) noexcept {
     if (virt && bytes > 0u) mmu_unmap_wc(virt, bytes);
 }
 
-CMDECK_KABI usize kabi_read_boot_cmdline(char* dst, usize cap) noexcept {
+CMDECK_ABI usize abi_read_boot_cmdline(char* dst, usize cap) noexcept {
     const StringRef cmd = boot_cmdline();
     if (!dst || cap == 0u) return cmd.size();
     const usize n = (cmd.size() < cap - 1u) ? cmd.size() : (cap - 1u);
@@ -184,7 +184,7 @@ CMDECK_KABI usize kabi_read_boot_cmdline(char* dst, usize cap) noexcept {
     return n;
 }
 
-CMDECK_KABI i32 kabi_vfs_read_file_alloc(const char* path, usize path_len, u8** out_ptr, usize* out_len) noexcept {
+CMDECK_ABI i32 abi_vfs_read_file_alloc(const char* path, usize path_len, u8** out_ptr, usize* out_len) noexcept {
     if (!path || path_len == 0u || !out_ptr || !out_len) return -1;
     auto r = fs_read_file(StringRef(path, path_len));
     if (r.is_err()) return -as<i32>(to_underlying(r.error().code));
@@ -202,45 +202,45 @@ CMDECK_KABI i32 kabi_vfs_read_file_alloc(const char* path, usize path_len, u8** 
     return 0;
 }
 
-CMDECK_KABI void kabi_vfs_free_buf(u8* ptr, usize len) noexcept {
+CMDECK_ABI void abi_vfs_free_buf(u8* ptr, usize len) noexcept {
     if (ptr && len > 0u) default_allocator()->free_bytes(ptr, len, 16u);
 }
 
-CMDECK_KABI i32 kabi_register_service(const char* name, void* ptr) noexcept {
-    if (!g_kabi_dm || !name) return -1;
-    return g_kabi_dm->register_service(StringRef(name), ptr).is_ok() ? 0 : -1;
+CMDECK_ABI i32 abi_register_service(const char* name, void* ptr) noexcept {
+    if (!g_abi_dm || !name) return -1;
+    return g_abi_dm->register_service(StringRef(name), ptr).is_ok() ? 0 : -1;
 }
 
-CMDECK_KABI void* kabi_query_service(const char* name) noexcept {
-    if (!g_kabi_dm || !name) return nullptr;
-    return g_kabi_dm->query_service(StringRef(name));
+CMDECK_ABI void* abi_query_service(const char* name) noexcept {
+    if (!g_abi_dm || !name) return nullptr;
+    return g_abi_dm->query_service(StringRef(name));
 }
 
 } // namespace
 
 void DeviceManager::init_kernel_api() noexcept {
-    g_kabi_dm = this;
-    m_kabi = CmdeckKernelApi{};
-    m_kabi.kabi_version = kCmdeckKabiVersion;
-    m_kabi.struct_size = as<u32>(sizeof(CmdeckKernelApi));
-    m_kabi.device_manager = this;
-    m_kabi.log_write = &kabi_log_write;
-    m_kabi.monotonic_ns = &kabi_monotonic_ns;
-    m_kabi.sleep_us = &kabi_sleep_us;
-    m_kabi.alloc_heap = &kabi_alloc_heap;
-    m_kabi.free_heap = &kabi_free_heap;
-    m_kabi.alloc_dma_pages = &kabi_alloc_dma_pages;
-    m_kabi.free_dma_pages = &kabi_free_dma_pages;
-    m_kabi.map_mmio = &kabi_map_mmio;
-    m_kabi.unmap_mmio = &kabi_unmap_mmio;
-    m_kabi.map_wc = &kabi_map_wc;
-    m_kabi.unmap_wc = &kabi_unmap_wc;
-    m_kabi.read_boot_cmdline = &kabi_read_boot_cmdline;
-    m_kabi.vfs_read_file_alloc = &kabi_vfs_read_file_alloc;
-    m_kabi.vfs_free_buf = &kabi_vfs_free_buf;
-    m_kabi.register_service = &kabi_register_service;
-    m_kabi.query_service = &kabi_query_service;
-    kmod_set_kernel_api(&m_kabi);
+    g_abi_dm = this;
+    m_driver_abi = CmdeckKernelApi{};
+    m_driver_abi.abi_version = kCmdeckDriverAbiVersion;
+    m_driver_abi.struct_size = as<u32>(sizeof(CmdeckKernelApi));
+    m_driver_abi.device_manager = this;
+    m_driver_abi.log_write = &abi_log_write;
+    m_driver_abi.monotonic_ns = &abi_monotonic_ns;
+    m_driver_abi.sleep_us = &abi_sleep_us;
+    m_driver_abi.alloc_heap = &abi_alloc_heap;
+    m_driver_abi.free_heap = &abi_free_heap;
+    m_driver_abi.alloc_dma_pages = &abi_alloc_dma_pages;
+    m_driver_abi.free_dma_pages = &abi_free_dma_pages;
+    m_driver_abi.map_mmio = &abi_map_mmio;
+    m_driver_abi.unmap_mmio = &abi_unmap_mmio;
+    m_driver_abi.map_wc = &abi_map_wc;
+    m_driver_abi.unmap_wc = &abi_unmap_wc;
+    m_driver_abi.read_boot_cmdline = &abi_read_boot_cmdline;
+    m_driver_abi.vfs_read_file_alloc = &abi_vfs_read_file_alloc;
+    m_driver_abi.vfs_free_buf = &abi_vfs_free_buf;
+    m_driver_abi.register_service = &abi_register_service;
+    m_driver_abi.query_service = &abi_query_service;
+    kmod_set_kernel_api(&m_driver_abi);
 }
 
 const AcpiInfo* DeviceManager::acpi_info() const noexcept {
@@ -320,14 +320,14 @@ Error DeviceManager::init(PageBitmapAllocator& phys_pages,
 #endif
 
     // Phase A (priority 0..49): buses, input, storage, and wired/USB NICs (before VFS mount).
-    const usize probed_early = global_driver_registry().probe_range(m_kabi, 0u, 49u);
+    const usize probed_early = global_driver_registry().probe_range(m_driver_abi, 0u, 49u);
 
     if (cfg.mount_data_vfs) {
         keel::discard(mount_registered_disks(cfg.format_blank_data_disk));
     }
 
     // Phase B (priority 50..0xFFFF): display/GPU (can load /data/firmware/...) and audio drivers.
-    const usize probed_late = global_driver_registry().probe_range(m_kabi, 50u, 0xFFFFu);
+    const usize probed_late = global_driver_registry().probe_range(m_driver_abi, 50u, 0xFFFFu);
     keel::println("[CMDECK] Kernel DeviceManager: pcie={} drivers_probed={}+{}",
                   m_pci.devices().size(), probed_early, probed_late);
 
@@ -1124,7 +1124,7 @@ void DeviceManager::shutdown() noexcept {
     m_data_cache.shutdown();
     m_data_part.reset();
 
-    global_driver_registry().remove_all(m_kabi);
+    global_driver_registry().remove_all(m_driver_abi);
 
     for (usize i = 0u; i < m_disk_count; ++i) {
         m_disks[i].ro_guard.reset(nullptr);
@@ -1150,9 +1150,9 @@ void DeviceManager::shutdown() noexcept {
     m_pci_ok = false;
     m_has_fb = false;
     m_pages = nullptr;
-    if (g_kabi_dm == this) {
+    if (g_abi_dm == this) {
         kmod_set_kernel_api(nullptr);
-        g_kabi_dm = nullptr;
+        g_abi_dm = nullptr;
     }
     m_initialized = false;
 }

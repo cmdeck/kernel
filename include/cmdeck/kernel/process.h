@@ -45,6 +45,21 @@ void process_subsystem_init(PageBitmapAllocator& pages) noexcept;
 [[nodiscard]] Result<UserProcessOutput> process_collect_output(void* proc_handle, Allocator* alloc = nullptr);
 void process_close_handle(void* proc_handle) noexcept;
 [[nodiscard]] usize process_active_count() noexcept;
+
+// Internal Ring-0 syscall dispatch and user-memory helpers (not exposed in cmdeck/abi/).
+[[nodiscard]] i64 kernel_dispatch_syscall(u64 num,
+                                          u64 a0,
+                                          u64 a1,
+                                          u64 a2,
+                                          u64 a3,
+                                          u64 a4,
+                                          u64 a5) noexcept;
+void user_process_check_pending_kill_on_return() noexcept;
+[[noreturn]] void user_process_terminate_from_trap(i32 exit_code, u64 fault_pc, u64 fault_addr) noexcept;
+
+extern "C" [[noreturn]] void arch_enter_usermode(u64 entry_pc, u64 user_sp, u64 argc, u64 argv_va) noexcept;
+[[nodiscard]] Error copy_from_user(void* kernel_dst, u64 user_src_va, usize len) noexcept;
+[[nodiscard]] Error copy_to_user(u64 user_dst_va, const void* kernel_src, usize len) noexcept;
 #endif
 
 } // namespace cmdeck
