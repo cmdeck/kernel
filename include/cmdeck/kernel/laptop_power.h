@@ -2,6 +2,7 @@
 #include "cmdeck/abi/prelude.h"
 
 #include "keel/core.h"
+#include "keel/error.h"
 
 namespace cmdeck {
 
@@ -27,5 +28,29 @@ void system_power_off() noexcept;
 
 /// Requests clean system reboot (`FADT RESET_REG` -> PCI `0xCF9` -> `i8042 0xFE`).
 void system_reboot() noexcept;
+
+struct BootNextStatus {
+    bool supported = false;
+    bool has_boot_current = false;
+    u16 boot_current = 0u;
+    bool has_boot_next = false;
+    u16 boot_next = 0u;
+    u64 last_efi_status = 0u;
+};
+
+/// Queries UEFI `BootCurrent` / `BootNext` state without modifying NVRAM.
+[[nodiscard]] BootNextStatus query_boot_next_status() noexcept;
+
+/// Sets UEFI `BootNext = BootCurrent` on-demand (single reboot, never touches `BootOrder`).
+[[nodiscard]] Error arm_boot_next_self(u64* out_efi_status = nullptr) noexcept;
+
+/// Deletes UEFI `BootNext` if currently set.
+[[nodiscard]] Error clear_boot_next(u64* out_efi_status = nullptr) noexcept;
+
+/// Arms `BootNext = BootCurrent` and performs warm reboot back into `cmdeck`.
+void system_reboot_to_self() noexcept;
+
+/// Clears `BootNext` (only if set) and reboots into the default firmware OS (e.g. Windows).
+void system_reboot_to_host() noexcept;
 
 } // namespace cmdeck

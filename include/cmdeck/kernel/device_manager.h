@@ -147,12 +147,13 @@ public:
     // Ownership stays with the driver or caller until shutdown().
     void register_block_device(UniquePtr<BlockDevice> dev, StringRef name) noexcept;
     [[nodiscard]] bool mount_registered_disks(bool format_blank_data_disk) noexcept;
-    [[nodiscard]] bool is_data_mounted() const noexcept { return m_data_mounted; }
-    [[nodiscard]] bool is_boot_esp_mounted() const noexcept { return m_boot_esp_mounted; }
+    void on_hotplug_storage_added() noexcept;
+    [[nodiscard]] bool is_data_mounted() const noexcept { return m_data_mounted.load(MemoryOrder::Acquire); }
+    [[nodiscard]] bool is_boot_esp_mounted() const noexcept { return m_boot_esp_mounted.load(MemoryOrder::Acquire); }
     [[nodiscard]] StringRef block_device_name() const noexcept { return m_blk_name.as_ref(); }
-    [[nodiscard]] usize disk_count() const noexcept { return m_disk_count; }
+    [[nodiscard]] usize disk_count() const noexcept { return m_disk_count.load(MemoryOrder::Acquire); }
     [[nodiscard]] const DiskCandidateInfo* disk_info(usize idx) const noexcept {
-        return (idx < m_disk_count) ? &m_disk_infos[idx] : nullptr;
+        return (idx < m_disk_count.load(MemoryOrder::Acquire)) ? &m_disk_infos[idx] : nullptr;
     }
     void sync_storage() noexcept;
 
@@ -238,15 +239,16 @@ private:
     void* m_tp_cnt_ctx = nullptr;
     TouchpadCountFn m_tp_cnt_fn = nullptr;
 
+    mutable Mutex m_storage_mu{};
     StaticArray<DiskSlot, kMaxDisks> m_disks{};
     StaticArray<DiskCandidateInfo, kMaxDisks> m_disk_infos{};
-    usize m_disk_count = 0u;
+    Atomic<usize> m_disk_count{0u};
     PartitionBlockDevice m_data_part{};
     BlockCache m_data_cache{};
-    bool m_data_mounted = false;
+    Atomic<bool> m_data_mounted{false};
     PartitionBlockDevice m_boot_part{};
     BlockCache m_boot_cache{};
-    bool m_boot_esp_mounted = false;
+    Atomic<bool> m_boot_esp_mounted{false};
     FixedString<32> m_blk_name{};
 
     UniquePtr<AudioDriver> m_active_audio{};

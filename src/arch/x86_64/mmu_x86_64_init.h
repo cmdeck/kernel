@@ -32,6 +32,7 @@ struct X86BootPtPool {
                                     X86BootPtPool* boot_pt_pool = nullptr) noexcept;
 
 [[nodiscard]] Error x86_64_ensure_mmio_uc(u64 phys_addr, usize byte_len) noexcept;
+[[nodiscard]] u64 x86_64_prepare_efi_rt_cr3() noexcept;
 void x86_64_set_ap_trampoline_phys(u64 phys_addr) noexcept;
 [[nodiscard]] u64 x86_64_ap_trampoline_phys() noexcept;
 

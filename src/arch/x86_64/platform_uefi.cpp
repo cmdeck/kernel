@@ -7,6 +7,7 @@
 #include "cmdeck/kernel/framebuffer.h"
 #include "cmdeck/kernel/irq.h"
 #include "cmdeck/kernel/driver_loader.h"
+#include "cmdeck/kernel/laptop_power.h"
 #include "cmdeck/kernel/mmu.h"
 #include "cmdeck/kernel/page_alloc.h"
 #include "cmdeck/kernel/process.h"
@@ -14,6 +15,7 @@
 #include "cmdeck/kernel/sched.h"
 #include "cmdeck/kernel/smp.h"
 #include "cmdeck/kernel/tls.h"
+#include "keel/atomic.h"
 #include "keel/format.h"
 #include "keel/memory.h"
 #include "mmu_x86_64_init.h"
@@ -186,6 +188,215 @@ struct EfiBootServices {
     void* locate_handle_buffer;
     EfiStatus(EFIAPI* locate_protocol)(const EfiGuid* protocol, void* registration, void** interface);
 };
+
+struct EfiRuntimeServices {
+    EfiTableHeader hdr;
+    void* get_time;
+    void* set_time;
+    void* get_wakeup_time;
+    void* set_wakeup_time;
+    void* set_virtual_address_map;
+    void* convert_pointer;
+    EfiStatus(EFIAPI* get_variable)(const u16* variable_name,
+                                    const EfiGuid* vendor_guid,
+                                    u32* attributes,
+                                    usize* data_size,
+                                    void* data);
+    void* get_next_variable_name;
+    EfiStatus(EFIAPI* set_variable)(const u16* variable_name,
+                                    const EfiGuid* vendor_guid,
+                                    u32 attributes,
+                                    usize data_size,
+                                    const void* data);
+    void* get_next_high_mono_count;
+    void(EFIAPI* reset_system)(u32 reset_type,
+                               EfiStatus reset_status,
+                               usize data_size,
+                               const void* reset_data);
+};
+static_assert(__builtin_offsetof(EfiRuntimeServices, get_variable) == 72u, "UEFI GetVariable offset");
+static_assert(__builtin_offsetof(EfiRuntimeServices, set_variable) == 88u, "UEFI SetVariable offset");
+static_assert(__builtin_offsetof(EfiRuntimeServices, reset_system) == 104u, "UEFI ResetSystem offset");
+
+constexpr u64 kEfiRuntimeServicesSig = 0x56524553544E5552ULL; // "RUNTSERV"
+constexpr u32 kEfiVarNvBsRt = 0x00000007u;
+constexpr u32 kEfiResetWarm = 1u;
+constexpr EfiStatus kEfiNotFound = (usize{1} << 63) | 14u;
+constexpr EfiGuid kEfiGlobalVariableGuid{
+    0x8BE4DF61u, 0x93CAu, 0x11D2u,
+    {0xAAu, 0x0Du, 0x00u, 0xE0u, 0x98u, 0x03u, 0x2Bu, 0x8Cu}
+};
+
+struct EfiRtScratch {
+    u16 var_name[16];
+    EfiGuid guid;
+    u32 attrs;
+    usize data_size;
+    u16 val16;
+    EfiStatus status;
+    u8 op;
+};
+
+constinit EfiRuntimeServices* g_efi_rt = nullptr;
+constinit bool g_has_boot_current = false;
+constinit u16 g_boot_current = 0u;
+constinit Atomic<bool> g_efi_rt_busy{false};
+constinit IrqSpinLock g_efi_rt_call_lock{};
+constinit EfiRtScratch g_efi_rt_scratch{};
+alignas(16) constinit u8 g_efi_rt_stack[65536]{};
+
+} // namespace
+
+// Zero-parameter freestanding dispatcher invoked after switching CR3, CR4.PGE, and RSP
+// to a 1:1 lower-half stack so no higher-half frame locals are touched inside firmware code.
+extern "C" __attribute__((noinline, used)) void cmdeck_efi_rt_dispatch_1to1() noexcept {
+    if (!g_efi_rt) {
+        g_efi_rt_scratch.status = (usize{1} << 63) | 3u;
+        return;
+    }
+    const u8 op = g_efi_rt_scratch.op;
+    if (op == 1u && g_efi_rt->get_variable) {
+        g_efi_rt_scratch.status = g_efi_rt->get_variable(
+            g_efi_rt_scratch.var_name,
+            &g_efi_rt_scratch.guid,
+            &g_efi_rt_scratch.attrs,
+            &g_efi_rt_scratch.data_size,
+            &g_efi_rt_scratch.val16
+        );
+    } else if (op == 2u && g_efi_rt->set_variable) {
+        g_efi_rt_scratch.status = g_efi_rt->set_variable(
+            g_efi_rt_scratch.var_name,
+            &g_efi_rt_scratch.guid,
+            kEfiVarNvBsRt,
+            sizeof(u16),
+            &g_efi_rt_scratch.val16
+        );
+    } else if (op == 3u && g_efi_rt->set_variable) {
+        g_efi_rt_scratch.status = g_efi_rt->set_variable(
+            g_efi_rt_scratch.var_name,
+            &g_efi_rt_scratch.guid,
+            kEfiVarNvBsRt,
+            0u,
+            nullptr
+        );
+    } else if (op == 4u && g_efi_rt->reset_system) {
+        g_efi_rt->reset_system(kEfiResetWarm, kEfiSuccess, 0u, nullptr);
+        g_efi_rt_scratch.status = (usize{1} << 63) | 7u;
+    } else {
+        g_efi_rt_scratch.status = (usize{1} << 63) | 3u;
+    }
+}
+
+namespace {
+
+void efi_rt_exec_on_current_cpu() noexcept {
+    IrqSpinLockGuard lk(g_efi_rt_call_lock);
+    if (online_cpu_count() > 1u && current_cpu_id() != 0u) {
+        g_efi_rt_scratch.status = (usize{1} << 63) | 3u;
+        return;
+    }
+    const u64 rt_cr3 = x86_64_prepare_efi_rt_cr3();
+    if (rt_cr3 == 0u || !g_efi_rt) {
+        g_efi_rt_scratch.status = (usize{1} << 63) | 3u; // EFI_UNSUPPORTED
+        return;
+    }
+
+    const u64 rt_rsp = ((reinterpret_cast<u64>(g_efi_rt_stack) + sizeof(g_efi_rt_stack)) & ~u64{0xFu}) - 64ULL;
+    u64 old_cr3 = 0u;
+    u64 old_cr0 = 0u;
+    u64 old_cr4 = 0u;
+    asm volatile(
+        "mov %%cr3, %0\n"
+        "mov %%cr0, %1\n"
+        "mov %%cr4, %2\n"
+        : "=r"(old_cr3), "=r"(old_cr0), "=r"(old_cr4)
+        :
+        : "memory"
+    );
+    const u64 rt_cr0 = old_cr0 & ~(u64{1} << 16); // Clear CR0.WP for UEFI runtime code globals
+    const u64 rt_cr4 = old_cr4 & ~(u64{1} << 7);  // Clear CR4.PGE to flush all Global TLB entries
+    asm volatile(
+        "mov %0, %%cr0\n"
+        "mov %1, %%cr4\n"
+        "mov %2, %%cr3\n"
+        :
+        : "r"(rt_cr0), "r"(rt_cr4), "r"(rt_cr3)
+        : "memory"
+    );
+
+    asm volatile(
+        "mov %%rsp, %%r12\n"
+        "mov %0, %%rsp\n"
+        "call cmdeck_efi_rt_dispatch_1to1\n"
+        "mov %%r12, %%rsp\n"
+        :
+        : "r"(rt_rsp)
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "cc", "memory"
+    );
+
+    asm volatile(
+        "mov %0, %%cr3\n"
+        "mov %1, %%cr4\n"
+        "mov %2, %%cr0\n"
+        :
+        : "r"(old_cr3), "r"(old_cr4), "r"(old_cr0)
+        : "memory"
+    );
+}
+
+void efi_rt_thread_entry(void* /*arg*/) noexcept {
+    efi_rt_exec_on_current_cpu();
+}
+
+void run_efi_rt_op_on_bsp(u8 op, u16 arg_val, u16& out_val, u64& out_status) noexcept {
+    out_val = 0u;
+    out_status = (usize{1} << 63) | 3u;
+    if (!g_efi_rt) {
+        return;
+    }
+    while (g_efi_rt_busy.exchange(true, MemoryOrder::Acquire)) {
+        if (sched_is_active()) {
+            sched_sleep_ns(1000000ULL);
+        } else {
+            cpu_relax();
+        }
+    }
+    struct BusyGuard {
+        ~BusyGuard() noexcept { g_efi_rt_busy.store(false, MemoryOrder::Release); }
+    } busy_guard{};
+    static constexpr u16 kBootNextName[] = {
+        u'B', u'o', u'o', u't', u'N', u'e', u'x', u't', u'\0'
+    };
+    g_efi_rt_scratch = EfiRtScratch{};
+    for (usize i = 0u; i < 9u; ++i) {
+        g_efi_rt_scratch.var_name[i] = kBootNextName[i];
+    }
+    g_efi_rt_scratch.guid = kEfiGlobalVariableGuid;
+    g_efi_rt_scratch.attrs = kEfiVarNvBsRt;
+    g_efi_rt_scratch.data_size = sizeof(u16);
+    g_efi_rt_scratch.val16 = arg_val;
+    g_efi_rt_scratch.status = (usize{1} << 63) | 3u;
+    g_efi_rt_scratch.op = op;
+
+    if (!sched_is_active()) {
+        efi_rt_exec_on_current_cpu();
+    } else {
+        SchedThreadOptions opts{};
+        opts.name = "efi_rt_bsp";
+        opts.stack_pages = 16u; // 64 KiB kernel stack for thread frame before switching to 1:1 stack
+        opts.priority = SchedPriority::RealTime;
+        opts.cpu_affinity_mask = u64{1};
+        auto sp = sched_spawn_thread_ex(&efi_rt_thread_entry, nullptr, opts);
+        if (sp.is_ok()) {
+            keel::discard(sched_join_thread(sp.value()));
+        } else {
+            return;
+        }
+    }
+    out_val = g_efi_rt_scratch.val16;
+    out_status = as<u64>(g_efi_rt_scratch.status);
+}
 
 struct EfiSystemTable {
     EfiTableHeader hdr;
@@ -872,6 +1083,61 @@ void quiesce_intel_vtd_dmar() noexcept {
 
 const AcpiInfo& x86_64_acpi_info() noexcept { return g_acpi_info; }
 
+BootNextStatus x86_64_efi_query_boot_next() noexcept {
+    BootNextStatus out{};
+    out.supported = (g_efi_rt != nullptr && g_efi_rt->get_variable != nullptr);
+    out.has_boot_current = g_has_boot_current;
+    out.boot_current = g_boot_current;
+    if (!out.supported) {
+        return out;
+    }
+    u16 val = 0u;
+    u64 est = 0u;
+    run_efi_rt_op_on_bsp(1u, 0u, val, est);
+    out.last_efi_status = est;
+    if (est == as<u64>(kEfiSuccess)) {
+        out.has_boot_next = true;
+        out.boot_next = val;
+    }
+    return out;
+}
+
+Error x86_64_efi_arm_boot_next_self(u64* out_status) noexcept {
+    if (out_status) *out_status = (u64{1} << 63) | 3u;
+    if (!g_efi_rt || !g_efi_rt->set_variable || !g_has_boot_current) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+    u16 dummy = 0u;
+    u64 est = 0u;
+    run_efi_rt_op_on_bsp(2u, g_boot_current, dummy, est);
+    if (out_status) *out_status = est;
+    return (est == as<u64>(kEfiSuccess)) ? Error::ok() : Error{ErrorCode::IoError, as<i32>(est & 0xFFu)};
+}
+
+Error x86_64_efi_clear_boot_next(u64* out_status) noexcept {
+    if (out_status) *out_status = (u64{1} << 63) | 3u;
+    if (!g_efi_rt || !g_efi_rt->set_variable) {
+        return Error{ErrorCode::NotSupported, 0};
+    }
+    u16 dummy = 0u;
+    u64 est = 0u;
+    run_efi_rt_op_on_bsp(3u, 0u, dummy, est);
+    if (out_status) *out_status = est;
+    if (est == as<u64>(kEfiSuccess) || est == as<u64>(kEfiNotFound)) {
+        return Error::ok();
+    }
+    return Error{ErrorCode::IoError, as<i32>(est & 0xFFu)};
+}
+
+void x86_64_efi_try_warm_reset() noexcept {
+    if (!g_efi_rt || !g_efi_rt->reset_system) {
+        return;
+    }
+    u16 dummy = 0u;
+    u64 est = 0u;
+    run_efi_rt_op_on_bsp(4u, 0u, dummy, est);
+}
+
 void x86_64_boot_breadcrumb(StringRef label) noexcept {
     early_gop_draw_breadcrumb(label);
 }
@@ -1042,7 +1308,24 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::discard(bs->set_watchdog_timer(0u, 0u, 0u, nullptr));
     }
 
-    // 1. Discover ACPI RSDP from UEFI Configuration Table.
+    // 1. Discover ACPI RSDP from UEFI Configuration Table and capture read-only BootCurrent.
+    if (st->runtime_services) {
+        auto* rt = static_cast<cmdeck::EfiRuntimeServices*>(st->runtime_services);
+        if (rt->hdr.signature == cmdeck::kEfiRuntimeServicesSig && rt->get_variable) {
+            cmdeck::g_efi_rt = rt;
+            static constexpr keel::u16 kBootCurrentName[] = {
+                u'B', u'o', u'o', u't', u'C', u'u', u'r', u'r', u'e', u'n', u't', u'\0'
+            };
+            keel::u16 bc = 0u;
+            keel::usize bc_sz = sizeof(bc);
+            keel::u32 bc_attr = 0u;
+            if (rt->get_variable(kBootCurrentName, &cmdeck::kEfiGlobalVariableGuid, &bc_attr, &bc_sz, &bc) == cmdeck::kEfiSuccess &&
+                bc_sz == sizeof(keel::u16)) {
+                cmdeck::g_boot_current = bc;
+                cmdeck::g_has_boot_current = true;
+            }
+        }
+    }
     keel::u64 rsdp_phys = 0u;
     if (st->configuration_table) {
         for (keel::usize i = 0u; i < st->number_of_table_entries; ++i) {
@@ -1496,6 +1779,11 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
                   cmdeck::g_boot_pages.total_pages(),
                   cmdeck::g_boot_pages.span_count(),
                   has_gop ? "yes" : "no");
+    if (cmdeck::g_has_boot_current) {
+        keel::println("[CMDECK-UEFI] BootCurrent=0x{:04x} (efi_rt={})",
+                      cmdeck::g_boot_current,
+                      cmdeck::g_efi_rt ? "yes" : "no");
+    }
     keel::println("[KEEL-BARE] ACPI: cpus={} online_cpus={} lapic=0x{:x} ecam=0x{:x} hpet=0x{:x} tsc_hz={}",
                   cmdeck::g_acpi_info.cpu_count,
                   online_cpus,

@@ -30,6 +30,7 @@ constexpr u32 kMsrPat  = 0x00000277u;
 
 constinit bool g_mmu_ready = false;
 constinit u64 g_pml4_phys = 0u;
+constinit u64 g_efi_rt_pml4_phys = 0u;
 constinit PageBitmapAllocator* g_pt_pool = nullptr;
 constinit X86BootPtPool* g_boot_pt_pool = nullptr;
 constinit Atomic<u64> g_cpu_active_user_root[kMaxCpus]{};
@@ -296,6 +297,239 @@ void invlpg(u64 va) noexcept {
     }
     table_virt(cur_phys)[pt_index(va, 3u)] = (pa & kPteAddrMask) | encode_4k_flags(perms);
     return Error::ok();
+}
+
+[[nodiscard]] bool has_split_4k_pt_on_root(u64 root_phys, u64 va) noexcept {
+    u64 cur_phys = root_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        const u64 entry = table_virt(cur_phys)[pt_index(va, lvl)];
+        if ((entry & kPtePresent) == 0u) {
+            return false;
+        }
+        if (lvl == 2u) {
+            return (entry & kPtePs) == 0u;
+        }
+        cur_phys = entry & kPteAddrMask;
+    }
+    return false;
+}
+
+[[nodiscard]] Error map_2m_raw_on_root(u64 root_phys, u64 va, u64 pa, u64 pde_flags) noexcept {
+    u64 cur_phys = root_phys;
+    for (u32 lvl = 0u; lvl < 2u; ++lvl) {
+        u64* tbl = table_virt(cur_phys);
+        const usize idx = pt_index(va, lvl);
+        if ((tbl[idx] & kPtePresent) == 0u) {
+            const u64 next = alloc_zero_table();
+            if (next == 0u) return Error{ErrorCode::OutOfRange, 0};
+            tbl[idx] = next | kPtePresent | kPteWrite;
+            cur_phys = next;
+        } else {
+            cur_phys = tbl[idx] & kPteAddrMask;
+        }
+    }
+    table_virt(cur_phys)[pt_index(va, 2u)] = (pa & 0x000FFFFFFFE00000ULL) | pde_flags | kPtePs;
+    return Error::ok();
+}
+
+[[nodiscard]] Error map_4k_raw_on_root(u64 root_phys, u64 va, u64 pa, u64 pte_flags) noexcept {
+    if ((va & as<u64>(kPageMask)) != 0u || (pa & as<u64>(kPageMask)) != 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    u64 cur_phys = root_phys;
+    for (u32 lvl = 0u; lvl < 3u; ++lvl) {
+        u64* tbl = table_virt(cur_phys);
+        const usize idx = pt_index(va, lvl);
+        u64 entry = tbl[idx];
+        if ((entry & kPtePresent) == 0u) {
+            const u64 next = alloc_zero_table();
+            if (next == 0u) return Error{ErrorCode::OutOfRange, 0};
+            tbl[idx] = next | kPtePresent | kPteWrite;
+            cur_phys = next;
+        } else if (lvl == 2u && (entry & kPtePs) != 0u) {
+            const Error s_err = split_pd_2m_entry(tbl, idx);
+            if (s_err.is_err()) return s_err;
+            entry = tbl[idx];
+            cur_phys = entry & kPteAddrMask;
+        } else {
+            cur_phys = entry & kPteAddrMask;
+        }
+    }
+    table_virt(cur_phys)[pt_index(va, 3u)] = (pa & kPteAddrMask) | pte_flags;
+    return Error::ok();
+}
+
+void build_efi_rt_pml4(const X86EfiMemMapView& mem_map, const X86PeImageRange& kernel_pe) noexcept {
+    const u64 rt_root = alloc_zero_table();
+    if (rt_root == 0u) {
+        return;
+    }
+
+    // Mirror higher-half kernel entries so HHDM and KernelVM remain accessible during RT calls.
+    const u64* k_pml4 = table_virt(g_pml4_phys);
+    u64* rt_pml4 = table_virt(rt_root);
+    for (usize i = 256u; i < 512u; ++i) {
+        rt_pml4[i] = k_pml4[i];
+    }
+
+    constexpr u64 kBlock2M = 2ULL * 1024ULL * 1024ULL;
+    constexpr u64 kLow4G = 0x100000000ULL;
+    constexpr u64 kEfiMemoryRuntime = 0x8000000000000000ULL;
+    constexpr u64 kUcRwNx = kPtePresent | kPteWrite | kPtePcd | kPtePwt | kPteNx;
+    constexpr u64 kWbRwNx = kPtePresent | kPteWrite | kPteNx;
+    constexpr u64 kWbRwx = kPtePresent | kPteWrite;
+
+    // Baseline [0 .. 4 GiB) identity map as Uncached MMIO (covers PCH SPI/SMM registers below 4 GiB).
+    for (u64 pa = 0u; pa < kLow4G; pa += kBlock2M) {
+        if (map_2m_raw_on_root(rt_root, pa, pa, kUcRwNx).is_err()) return;
+    }
+    // Leave Page 0x0 unmapped (nullptr trap).
+    if (map_4k_raw_on_root(rt_root, 0u, 0u, 0u).is_err()) return;
+
+    // Overlay Write-Back RAM descriptors (preserving UC on MMIO overlaps and Page 0x0 unmapped).
+    for (usize i = 0u; i < mem_map.entry_count; ++i) {
+        u32 type = 0u;
+        u64 d_start = 0u;
+        u64 d_end = 0u;
+        u64 attr = 0u;
+        if (!desc_bounds(mem_map, i, type, d_start, d_end, attr)) continue;
+        if (!is_wb_desc(type, attr)) continue;
+        const u64 s = align_down_page_u64((d_start == 0u) ? as<u64>(kPageSize) : d_start);
+        const u64 e = align_up_page_u64((d_end > kUserSpaceLimit) ? kUserSpaceLimit : d_end);
+        if (e <= s) continue;
+        u64 pa = s;
+        while (pa < e) {
+            const u64 blk = pa & ~(kBlock2M - 1u);
+            const u64 blk_end = blk + kBlock2M;
+            bool mmio_conflict = (blk == 0u);
+            if (!mmio_conflict) {
+                for (usize j = 0u; j < mem_map.entry_count; ++j) {
+                    u32 t2 = 0u;
+                    u64 s2 = 0u;
+                    u64 e2 = 0u;
+                    u64 a2 = 0u;
+                    if (!desc_bounds(mem_map, j, t2, s2, e2, a2)) continue;
+                    if (is_mmio_desc(t2) && range_overlaps(blk, blk_end, s2, e2)) {
+                        mmio_conflict = true;
+                        break;
+                    }
+                }
+            }
+            if (pa == blk && blk_end <= e && !mmio_conflict && !has_split_4k_pt_on_root(rt_root, pa)) {
+                if (map_2m_raw_on_root(rt_root, pa, pa, kWbRwNx).is_err()) return;
+                pa = blk_end;
+            } else {
+                const u64 pa_end = pa + as<u64>(kPageSize);
+                bool page_mmio = false;
+                for (usize j = 0u; j < mem_map.entry_count; ++j) {
+                    u32 t2 = 0u;
+                    u64 s2 = 0u;
+                    u64 e2 = 0u;
+                    u64 a2 = 0u;
+                    if (!desc_bounds(mem_map, j, t2, s2, e2, a2)) continue;
+                    if (is_mmio_desc(t2) && range_overlaps(pa, pa_end, s2, e2)) {
+                        page_mmio = true;
+                        break;
+                    }
+                }
+                if (!page_mmio && pa != 0u) {
+                    if (map_4k_raw_on_root(rt_root, pa, pa, kWbRwNx).is_err()) return;
+                }
+                pa = pa_end;
+            }
+        }
+    }
+
+    // Apply strict PE W^X mappings for our own BOOTX64.EFI image in identity space.
+    if (kernel_pe.image_base != 0u && kernel_pe.image_size >= as<u64>(kPageSize)) {
+        const u8* img = reinterpret_cast<const u8*>(as<usize>(kernel_pe.image_base));
+        if (img[0] == 'M' && img[1] == 'Z') {
+            const usize pe_off = as<usize>(read_le32(img + 0x3Cu));
+            if (pe_off < kernel_pe.image_size && kernel_pe.image_size - pe_off >= 24u &&
+                img[pe_off + 0u] == 'P' && img[pe_off + 1u] == 'E' &&
+                img[pe_off + 2u] == 0u && img[pe_off + 3u] == 0u) {
+                const u16 num_sections = read_le16(img + pe_off + 6u);
+                const u16 opt_hdr_size = read_le16(img + pe_off + 20u);
+                const usize sec_table_off = pe_off + 24u + as<usize>(opt_hdr_size);
+                if (sec_table_off < kernel_pe.image_size &&
+                    as<u64>(num_sections) * 40u <= kernel_pe.image_size - as<u64>(sec_table_off)) {
+                    u32 first_sec_rva = Limits<u32>::kMax;
+                    for (u16 s = 0u; s < num_sections; ++s) {
+                        const u8* sh = img + sec_table_off + as<usize>(s) * 40u;
+                        const u32 rva = read_le32(sh + 12u);
+                        if (rva > 0u && rva < first_sec_rva) first_sec_rva = rva;
+                    }
+                    if (first_sec_rva != Limits<u32>::kMax && first_sec_rva > 0u) {
+                        const u64 hs = align_down_page_u64(kernel_pe.image_base);
+                        const u64 he = align_down_page_u64(kernel_pe.image_base + as<u64>(first_sec_rva));
+                        for (u64 pa = hs; pa < he; pa += as<u64>(kPageSize)) {
+                            if (map_4k_raw_on_root(rt_root, pa, pa, kPtePresent | kPteNx).is_err()) return;
+                        }
+                    }
+                    for (u16 s = 0u; s < num_sections; ++s) {
+                        const u8* sh = img + sec_table_off + as<usize>(s) * 40u;
+                        const u32 vsize = read_le32(sh + 8u);
+                        const u32 rva = read_le32(sh + 12u);
+                        const u32 raw_size = read_le32(sh + 16u);
+                        const u32 chars = read_le32(sh + 36u);
+                        const u32 span = (vsize != 0u) ? vsize : raw_size;
+                        if (span == 0u || as<u64>(rva) >= kernel_pe.image_size) continue;
+                        const u64 clamped = (as<u64>(span) > kernel_pe.image_size - as<u64>(rva))
+                                                ? (kernel_pe.image_size - as<u64>(rva))
+                                                : as<u64>(span);
+                        const u64 ss = align_down_page_u64(kernel_pe.image_base + as<u64>(rva));
+                        const u64 se = align_up_page_u64(kernel_pe.image_base + as<u64>(rva) + clamped);
+                        u64 flags = kPtePresent | kPteNx;
+                        if ((chars & 0x20000000u) != 0u) {
+                            flags = kPtePresent; // RX
+                        } else if ((chars & 0x80000000u) != 0u) {
+                            flags = kWbRwNx; // RW+NX
+                        }
+                        for (u64 pa = ss; pa < se; pa += as<u64>(kPageSize)) {
+                            if (map_4k_raw_on_root(rt_root, pa, pa, flags).is_err()) return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Overlay UEFI Runtime Services Code/Data, ACPI NVS, MMIO, and EFI_MEMORY_RUNTIME regions.
+    for (usize i = 0u; i < mem_map.entry_count; ++i) {
+        u32 type = 0u;
+        u64 d_start = 0u;
+        u64 d_end = 0u;
+        u64 attr = 0u;
+        if (!desc_bounds(mem_map, i, type, d_start, d_end, attr)) continue;
+        const bool is_rt_code = (type == 5u);
+        const bool is_rt_data = (type == 6u || type == 10u);
+        const bool is_mmio = is_mmio_desc(type);
+        const bool is_rt_attr = (attr & kEfiMemoryRuntime) != 0u;
+        if (!is_rt_code && !is_rt_data && !is_mmio && !is_rt_attr) continue;
+        const u64 s = align_down_page_u64((d_start == 0u) ? as<u64>(kPageSize) : d_start);
+        const u64 e = align_up_page_u64((d_end > kUserSpaceLimit) ? kUserSpaceLimit : d_end);
+        if (e <= s) continue;
+        if (is_mmio) {
+            u64 pa = s;
+            while (pa < e) {
+                if ((pa & (kBlock2M - 1u)) == 0u && (e - pa) >= kBlock2M && !has_split_4k_pt_on_root(rt_root, pa)) {
+                    if (map_2m_raw_on_root(rt_root, pa, pa, kUcRwNx).is_err()) return;
+                    pa += kBlock2M;
+                } else {
+                    if (map_4k_raw_on_root(rt_root, pa, pa, kUcRwNx).is_err()) return;
+                    pa += as<u64>(kPageSize);
+                }
+            }
+        } else {
+            // UEFI PE runtime drivers mix code and writable globals inside EfiRuntimeServicesCode.
+            const u64 flags = is_rt_code ? kWbRwx : kWbRwNx;
+            for (u64 pa = s; pa < e; pa += as<u64>(kPageSize)) {
+                if (map_4k_raw_on_root(rt_root, pa, pa, flags).is_err()) return;
+            }
+        }
+    }
+
+    g_efi_rt_pml4_phys = rt_root;
 }
 
 [[nodiscard]] Error apply_pe_wx(const X86PeImageRange& pe) noexcept {
@@ -641,10 +875,24 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
 
     g_mmu_ready = true;
     g_boot_pt_pool = nullptr;
+    build_efi_rt_pml4(mem_map, kernel_pe);
     // IA32_PAT PA4 = WC (programmed above) overrides every MTRR type per Intel SDM Table 12-7,
     // avoiding unsafe runtime MTRR reprogramming on TME/MKTME and multi-core systems.
     keel::discard(fb);
     return Error::ok();
+}
+
+u64 x86_64_prepare_efi_rt_cr3() noexcept {
+    if (!g_mmu_ready || g_efi_rt_pml4_phys == 0u) {
+        return 0u;
+    }
+    IrqSpinLockGuard guard(g_mmu_lock);
+    const u64* k_pml4 = table_virt(g_pml4_phys);
+    u64* rt_pml4 = table_virt(g_efi_rt_pml4_phys);
+    for (usize i = 256u; i < 512u; ++i) {
+        rt_pml4[i] = k_pml4[i];
+    }
+    return g_efi_rt_pml4_phys;
 }
 
 [[nodiscard]] Optional<PagePerms> query_perms_locked(u64 virt_addr) noexcept {

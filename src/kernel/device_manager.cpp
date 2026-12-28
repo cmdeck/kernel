@@ -336,7 +336,7 @@ Error DeviceManager::init(PageBitmapAllocator& phys_pages,
     }
 
     // Phase C: dynamically load signed *.drv drivers from /data/drivers.
-    if (cfg.autoload_drivers && m_data_mounted) {
+    if (cfg.autoload_drivers && is_data_mounted()) {
         keel::discard(autoload_drivers_from_dir("/data/drivers"));
     }
 
@@ -476,8 +476,9 @@ usize DeviceManager::i2c_touchpad_count() const noexcept {
 }
 
 void DeviceManager::register_block_device(UniquePtr<BlockDevice> dev, StringRef name) noexcept {
-    if (!dev || m_disk_count >= kMaxDisks) return;
-    const usize idx = m_disk_count++;
+    LockGuard<Mutex> lk(m_storage_mu);
+    const usize idx = m_disk_count.load(MemoryOrder::Relaxed);
+    if (!dev || idx >= kMaxDisks) return;
     const bool rem = dev->is_removable();
     m_disks[idx].raw_dev = keel::move(dev);
     m_disks[idx].ro_guard.reset(m_disks[idx].raw_dev.get());
@@ -490,10 +491,13 @@ void DeviceManager::register_block_device(UniquePtr<BlockDevice> dev, StringRef 
     info.removable = rem;
     // Internal fixed disks start write-protected by kernel policy.
     info.write_protected = !rem;
+    info.mounted_data = false;
+    info.mounted_boot = false;
+    m_disk_count.store(idx + 1u, MemoryOrder::Release);
 }
 
 void DeviceManager::try_mount_boot_esp_on_disk(BlockDevice& dev, StringRef dev_name, const PartitionTable& pt) noexcept {
-    if (m_boot_esp_mounted) return;
+    if (m_boot_esp_mounted.load(MemoryOrder::Acquire)) return;
     for (usize i = 0u; i < pt.count; ++i) {
         const PartitionEntry& pe = pt.entries[i];
         const bool is_gpt_esp = (pe.scheme == PartitionScheme::Gpt) &&
@@ -512,7 +516,7 @@ void DeviceManager::try_mount_boot_esp_on_disk(BlockDevice& dev, StringRef dev_n
             const auto efi_stat = fs_r.value()->stat("/EFI/BOOT");
             if (is_gpt_esp || (efi_stat.is_ok() && efi_stat.value().is_dir)) {
                 if (kernel_vfs().mount("/boot", keel::move(fs_r.value())).is_ok()) {
-                    m_boot_esp_mounted = true;
+                    m_boot_esp_mounted.store(true, MemoryOrder::Release);
                     keel::println("[CMDECK] Mounted /boot (FAT32 ESP) on {} (lba={}, blocks={})",
                                   dev_name, pe.first_lba, pe.block_count);
                     return;
@@ -525,7 +529,8 @@ void DeviceManager::try_mount_boot_esp_on_disk(BlockDevice& dev, StringRef dev_n
 }
 
 bool DeviceManager::mount_registered_disks(bool format_blank_data_disk) noexcept {
-    if (m_data_mounted) return true;
+    LockGuard<Mutex> lk(m_storage_mu);
+    if (m_data_mounted.load(MemoryOrder::Acquire)) return true;
 
     auto try_slot = [&](usize idx, bool allow_format) noexcept -> bool {
         DiskSlot& slot = m_disks[idx];
@@ -596,13 +601,13 @@ bool DeviceManager::mount_registered_disks(bool format_blank_data_disk) noexcept
             auto fs_r = ExfatFilesystem::mount(m_data_cache);
             if (fs_r.is_ok() && kernel_vfs().mount("/data", keel::move(fs_r.value())).is_ok()) {
                 m_blk_name.assign(info.name.as_ref());
-                m_data_mounted = true;
+                m_data_mounted.store(true, MemoryOrder::Release);
                 info.mounted_data = true;
                 keel::println("[CMDECK] Mounted /data (exFAT) on {} (rw={})",
                               info.name.as_ref(), info.write_protected ? "no" : "yes");
                 if (!freshly_formatted && pt.is_ok()) {
                     try_mount_boot_esp_on_disk(*active_io, info.name.as_ref(), pt.value());
-                    if (m_boot_esp_mounted) {
+                    if (m_boot_esp_mounted.load(MemoryOrder::Acquire)) {
                         info.mounted_boot = true;
                     }
                 }
@@ -623,27 +628,43 @@ bool DeviceManager::mount_registered_disks(bool format_blank_data_disk) noexcept
     };
 
     // Pass 1: removable media (USB flash drives, SD cards).
-    for (usize i = 0u; i < m_disk_count; ++i) {
+    const usize count = m_disk_count.load(MemoryOrder::Acquire);
+    for (usize i = 0u; i < count; ++i) {
         if (m_disk_infos[i].removable && try_slot(i, false)) return true;
     }
     // Pass 2: fixed disks carrying an existing CMDECK_DATA / KEEL_LIVE label (still write-protected!).
-    for (usize i = 0u; i < m_disk_count; ++i) {
+    for (usize i = 0u; i < count; ++i) {
         if (!m_disk_infos[i].removable && try_slot(i, false)) return true;
     }
     // Pass 3: explicit opt-in format of all-zero blank disk (QEMU test disks only).
     if (format_blank_data_disk) {
-        for (usize i = 0u; i < m_disk_count; ++i) {
+        for (usize i = 0u; i < count; ++i) {
             if (!m_disk_infos[i].removable && try_slot(i, true)) return true;
         }
     }
     return false;
 }
 
+void DeviceManager::on_hotplug_storage_added() noexcept {
+    if (!m_initialized || !m_cfg.mount_data_vfs || is_data_mounted()) return;
+    if (mount_registered_disks(false)) {
+        if (m_cfg.autoload_drivers && is_data_mounted()) {
+            keel::discard(autoload_drivers_from_dir("/data/drivers"));
+        }
+        if (!m_diag_app_name.empty()) {
+            write_boot_diagnostics(m_diag_app_name.as_ref(), m_diag_renderer_name.as_ref());
+        }
+    }
+}
+
 void DeviceManager::sync_storage() noexcept {
-    if (!m_data_mounted && !m_boot_esp_mounted) return;
+    LockGuard<Mutex> lk(m_storage_mu);
+    const bool data_ok = m_data_mounted.load(MemoryOrder::Acquire);
+    const bool boot_ok = m_boot_esp_mounted.load(MemoryOrder::Acquire);
+    if (!data_ok && !boot_ok) return;
     keel::discard(kernel_vfs().sync_all());
-    if (m_data_mounted) keel::discard(m_data_cache.flush());
-    if (m_boot_esp_mounted) keel::discard(m_boot_cache.flush());
+    if (data_ok) keel::discard(m_data_cache.flush());
+    if (boot_ok) keel::discard(m_boot_cache.flush());
 }
 
 void DeviceManager::register_audio_driver(UniquePtr<AudioDriver> drv, StringRef name) noexcept {
@@ -872,7 +893,7 @@ void DeviceManager::bring_up_network_sync(StringRef cmdline, u32 dhcp_timeout_ms
     }
     keel::println("[CMDECK] Network ready: {} ip={}.{}.{}.{}",
                   m_nic_name.as_ref(), ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]);
-    if (m_data_mounted && !m_diag_app_name.empty()) {
+    if (is_data_mounted() && !m_diag_app_name.empty()) {
         write_boot_diagnostics(m_diag_app_name.as_ref(), m_diag_renderer_name.as_ref());
     }
 }
@@ -1049,18 +1070,20 @@ usize DeviceManager::autoload_drivers_from_dir(StringRef dir_path) noexcept {
 }
 
 void DeviceManager::flush_boot_log() noexcept {
-    if (!m_data_mounted && !m_boot_esp_mounted) return;
+    const bool data_ok = is_data_mounted();
+    const bool boot_ok = is_boot_esp_mounted();
+    if (!data_ok && !boot_ok) return;
     static char log_buf[kConsoleLogCapacity];
     u64 start_seq = 0u;
     u64 next_seq = 0u;
     const usize n = console_log_read_since(0u, MutArrayRef<char>(log_buf, sizeof(log_buf)), start_seq, next_seq);
     if (n > 0u) {
         const StringRef txt(log_buf, n);
-        if (m_data_mounted) {
+        if (data_ok) {
             keel::discard(fs_create_dirs("/data/logs"));
             keel::discard(fs_write_text("/data/logs/boot.log", txt));
         }
-        if (m_boot_esp_mounted) {
+        if (boot_ok) {
             keel::discard(fs_create_dirs("/boot/logs"));
             keel::discard(fs_write_text("/boot/logs/boot.log", txt));
         }
@@ -1071,7 +1094,9 @@ void DeviceManager::flush_boot_log() noexcept {
 void DeviceManager::write_boot_diagnostics(StringRef app_name, StringRef renderer_name) noexcept {
     if (!app_name.empty()) m_diag_app_name.assign(app_name);
     if (!renderer_name.empty()) m_diag_renderer_name.assign(renderer_name);
-    if (!m_data_mounted && !m_boot_esp_mounted) return;
+    const bool data_ok = is_data_mounted();
+    const bool boot_ok = is_boot_esp_mounted();
+    if (!data_ok && !boot_ok) return;
     const LaptopTelemetrySnapshot tel = laptop_telemetry();
     String json{};
     json.reserve(1024u);
@@ -1079,15 +1104,15 @@ void DeviceManager::write_boot_diagnostics(StringRef app_name, StringRef rendere
     json.append(format_buf(buf, "{\"os\":\"cmdeck\",\"app\":\"{}\",\"gpu\":\"{}\",\"renderer\":\"{}\",\"fb\":[{},{}]",
                            app_name, m_gpu_name.as_ref(), renderer_name, m_fb.width, m_fb.height));
     json.append(format_buf(buf, ",\"dataMounted\":{},\"espMounted\":{},\"blk\":\"{}\"",
-                           m_data_mounted ? "true" : "false",
-                           m_boot_esp_mounted ? "true" : "false",
+                           data_ok ? "true" : "false",
+                           boot_ok ? "true" : "false",
                            m_blk_name.as_ref()));
     json.append(format_buf(buf, ",\"netUp\":{},\"nic\":\"{}\",\"ip\":\"{}\",\"cpuTempC\":{}}\n",
                            m_net_up ? "true" : "false",
                            m_nic_name.as_ref(),
                            m_ip_str.as_ref(),
                            tel.cpu_temp_c));
-    if (m_data_mounted) {
+    if (data_ok) {
         keel::discard(fs_create_dirs("/data/logs"));
         keel::discard(fs_write_text("/data/logs/boot_diag.json", json.as_ref()));
     }
@@ -1113,11 +1138,11 @@ void DeviceManager::shutdown() noexcept {
         m_active_audio.reset();
     }
 
-    if (m_data_mounted || m_boot_esp_mounted) {
+    if (m_data_mounted.load(MemoryOrder::Acquire) || m_boot_esp_mounted.load(MemoryOrder::Acquire)) {
         keel::discard(kernel_vfs().sync_all());
         kernel_vfs().clear_mounts();
-        m_data_mounted = false;
-        m_boot_esp_mounted = false;
+        m_data_mounted.store(false, MemoryOrder::Release);
+        m_boot_esp_mounted.store(false, MemoryOrder::Release);
     }
     m_boot_cache.shutdown();
     m_boot_part.reset();
@@ -1126,12 +1151,13 @@ void DeviceManager::shutdown() noexcept {
 
     global_driver_registry().remove_all(m_driver_abi);
 
-    for (usize i = 0u; i < m_disk_count; ++i) {
+    const usize count = m_disk_count.load(MemoryOrder::Acquire);
+    for (usize i = 0u; i < count; ++i) {
         m_disks[i].ro_guard.reset(nullptr);
         m_disks[i].raw_dev.reset();
         m_disks[i].active = false;
     }
-    m_disk_count = 0u;
+    m_disk_count.store(0u, MemoryOrder::Release);
     m_kbd_count = 0u;
     m_ptr_count = 0u;
     m_active_gles3 = nullptr;

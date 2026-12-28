@@ -7,6 +7,7 @@
 #include "cmdeck/kernel/acpi.h"
 #include "cmdeck/kernel/mmu.h"
 #include "cmdeck/kernel/spinlock.h"
+#include "keel/format.h"
 #include "keel/time.h"
 #endif
 
@@ -16,6 +17,10 @@ using namespace keel;
 #if defined(KEEL_FREESTANDING) && defined(__x86_64__)
 
 const AcpiInfo& x86_64_acpi_info() noexcept;
+BootNextStatus x86_64_efi_query_boot_next() noexcept;
+Error x86_64_efi_arm_boot_next_self(u64* out_status) noexcept;
+Error x86_64_efi_clear_boot_next(u64* out_status) noexcept;
+void x86_64_efi_try_warm_reset() noexcept;
 
 namespace {
 
@@ -204,6 +209,36 @@ void system_reboot() noexcept {
     halt_forever();
 }
 
+BootNextStatus query_boot_next_status() noexcept {
+    return x86_64_efi_query_boot_next();
+}
+
+Error arm_boot_next_self(u64* out_efi_status) noexcept {
+    return x86_64_efi_arm_boot_next_self(out_efi_status);
+}
+
+Error clear_boot_next(u64* out_efi_status) noexcept {
+    return x86_64_efi_clear_boot_next(out_efi_status);
+}
+
+void system_reboot_to_self() noexcept {
+    u64 est = 0u;
+    const Error e = arm_boot_next_self(&est);
+    keel::println("[CMDECK-UEFI] reboot_to_self: BootNext arm ok={} efi_status=0x{:x}",
+                  e.is_ok() ? "yes" : "no", est);
+    x86_64_efi_try_warm_reset();
+    system_reboot();
+}
+
+void system_reboot_to_host() noexcept {
+    const BootNextStatus bs = query_boot_next_status();
+    if (bs.has_boot_next) {
+        keel::discard(clear_boot_next());
+    }
+    x86_64_efi_try_warm_reset();
+    system_reboot();
+}
+
 #else
 
 LaptopTelemetrySnapshot sample_laptop_telemetry(u8 current_backlight_pct) noexcept {
@@ -222,6 +257,28 @@ void system_reboot() noexcept {
 #if defined(KEEL_FREESTANDING)
     halt_forever();
 #endif
+}
+
+BootNextStatus query_boot_next_status() noexcept {
+    return BootNextStatus{};
+}
+
+Error arm_boot_next_self(u64* out_efi_status) noexcept {
+    if (out_efi_status) *out_efi_status = 0u;
+    return Error{ErrorCode::NotSupported, 0};
+}
+
+Error clear_boot_next(u64* out_efi_status) noexcept {
+    if (out_efi_status) *out_efi_status = 0u;
+    return Error{ErrorCode::NotSupported, 0};
+}
+
+void system_reboot_to_self() noexcept {
+    system_reboot();
+}
+
+void system_reboot_to_host() noexcept {
+    system_reboot();
 }
 
 #endif // KEEL_FREESTANDING && __x86_64__
