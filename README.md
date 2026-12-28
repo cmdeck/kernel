@@ -1,0 +1,22 @@
+﻿# cmdeck/kernel
+
+Ring-0 freestanding C++20 microkernel for the **cmdeck** minimal bare-metal OS (`*.kmod`, `*.app`, `*.nk`), supporting `x86_64` (UEFI), `aarch64`, `riscv64`, and `loongarch64`.
+
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
+## Highlights
+
+- **Stable Binary Boundary (`CMDECK_KABI`)**: Clean ABI separation between kernel and loadable drivers (`include/cmdeck/abi/`), enforcing `sysv_abi` across freestanding `x86_64` UEFI PE/COFF and ELF64 `*.kmod` modules.
+- **Two-Phase `DeviceManager` & `DriverRegistry`**: Zero vendor drivers inside the kernel; hardware probes run in priority phases (`0..49` before VFS mount, `50..0xFFFF` after `/data` mount for firmware-backed GPUs and audio).
+- **Signed `*.kmod` ELF64 Loader**: Fail-closed `KMODSIG1` Ed25519 signature verification, strict per-page W^X + `PT_GNU_RELRO`, and guard pages around mapped module images.
+- **Ring-3 `*.app` Process Loader & IPC**: Isolated user-space ELF64 PIE execution with syscall dispatch and IPC message headers.
+- **VFS & Internal SSD Write-Protection**: `FAT32` ESP (`/boot`) + `exFAT` (`/data`) over GPT/MBR with `WriteProtectedBlockDevice` guarding fixed internal disks (`NVMe`, `VMD-NVMe`, `AHCI`) against accidental writes.
+- **Zero-Dependency `NetStack` & `FramebufferConsole`**: Built-in Ethernet/ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP stack with background worker thread, plus Write-Combining-safe `TTY1` text console with embedded `KeelMono` TTF glyphs.
+
+## License
+
+BSD Zero Clause License (`0BSD`). See [LICENSE](LICENSE) for details.
