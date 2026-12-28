@@ -123,6 +123,30 @@ struct UserProcess {
 constinit PageBitmapAllocator* g_proc_pages = nullptr;
 constinit Atomic<u64> g_next_pid{100u};
 constinit Atomic<usize> g_active_procs{0u};
+constinit IrqSpinLock g_proc_reg_lock{};
+constinit StaticArray<UserProcess*, 64> g_proc_reg{};
+
+void register_process(UserProcess* p) noexcept {
+    if (!p) return;
+    IrqSpinLockGuard lk(g_proc_reg_lock);
+    for (usize i = 0u; i < g_proc_reg.size(); ++i) {
+        if (g_proc_reg[i] == nullptr) {
+            g_proc_reg[i] = p;
+            return;
+        }
+    }
+}
+
+void unregister_process(UserProcess* p) noexcept {
+    if (!p) return;
+    IrqSpinLockGuard lk(g_proc_reg_lock);
+    for (usize i = 0u; i < g_proc_reg.size(); ++i) {
+        if (g_proc_reg[i] == p) {
+            g_proc_reg[i] = nullptr;
+            return;
+        }
+    }
+}
 
 [[nodiscard]] bool page_covered_by_relro_user(const Elf64ParsedImage& img, u64 rel_va) noexcept {
     if (!img.has_relro) return false;
@@ -197,6 +221,7 @@ void process_retain(UserProcess* p) noexcept {
 void process_release(UserProcess* p) noexcept {
     if (!p) return;
     if (p->refs.fetch_sub(1u, MemoryOrder::AcqRel) == 1u) {
+        unregister_process(p);
         destroy_vm_space(p->vm);
         Allocator* sys = system_allocator();
         p->~UserProcess();
@@ -987,11 +1012,13 @@ Result<void*> process_spawn_elf(ByteRef elf_bytes,
 
     // Caller holds ref 1; spawned thread holds ref 2.
     process_retain(p);
+    register_process(p);
     g_active_procs.fetch_add(1u, MemoryOrder::Release);
     const StringRef tname = (!argv.empty() && !argv[0].empty()) ? argv[0] : StringRef("app");
     auto tr = sched_spawn_thread(&user_thread_entry, p, tname, 32u);
     if (tr.is_err()) {
         g_active_procs.fetch_sub(1u, MemoryOrder::Release);
+        unregister_process(p);
         process_release(p); // drop thread ref
         process_release(p); // drop caller ref
         return tr.error();
@@ -1045,6 +1072,56 @@ Error process_kill_handle(void* proc_handle) noexcept {
     auto* p = static_cast<UserProcess*>(proc_handle);
     p->kill_requested.store(true, MemoryOrder::Release);
     return Error::ok();
+}
+
+Error process_kill_pid(u64 pid) noexcept {
+    if (pid == 0u) return Error{ErrorCode::InvalidArgument, 0};
+    IrqSpinLockGuard lk(g_proc_reg_lock);
+    for (usize i = 0u; i < g_proc_reg.size(); ++i) {
+        UserProcess* p = g_proc_reg[i];
+        if (!p || p->refs.load(MemoryOrder::Acquire) == 0u) continue;
+        if (p->pid == pid) {
+            p->kill_requested.store(true, MemoryOrder::Release);
+            return Error::ok();
+        }
+    }
+    return Error{ErrorCode::NotFound, 0};
+}
+
+usize process_list_all(MutArrayRef<UserProcessInfo> out) noexcept {
+    if (out.empty()) return 0u;
+    usize count = 0u;
+    IrqSpinLockGuard lk(g_proc_reg_lock);
+    for (usize i = 0u; i < g_proc_reg.size() && count < out.size(); ++i) {
+        UserProcess* p = g_proc_reg[i];
+        if (!p || p->refs.load(MemoryOrder::Acquire) == 0u) continue;
+        UserProcessInfo& dst = out[count++];
+        dst.pid = p->pid;
+        dst.exited = p->exited.load(MemoryOrder::Acquire);
+        dst.kill_requested = p->kill_requested.load(MemoryOrder::Acquire);
+        dst.start_ns = p->start_ns;
+        dst.cwd.assign(p->cwd.as_ref());
+        if (!p->args.empty() && !p->args[0].empty()) {
+            dst.name.assign(p->args[0].as_ref());
+        } else {
+            dst.name.assign("app");
+        }
+        usize mapped = 0u;
+        if (!p->vm_torn_down.load(MemoryOrder::Acquire)) {
+            for (usize r = 0u; r < kMaxVmRegions; ++r) {
+                if (p->vm.regions[r].used) {
+                    mapped += p->vm.regions[r].page_count;
+                }
+            }
+        }
+        dst.mapped_pages = mapped;
+        IrqSpinLockGuard plk(p->lock);
+        dst.exit_code = p->exit_code;
+        dst.end_ns = p->end_ns;
+        dst.stdout_bytes = p->stdout_buf.size();
+        dst.stderr_bytes = p->stderr_buf.size();
+    }
+    return count;
 }
 
 Result<UserProcessOutput> process_collect_output(void* proc_handle, Allocator* alloc) {

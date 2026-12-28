@@ -4,6 +4,7 @@
 #include "cmdeck/kernel/cpu.h"
 #include "cmdeck/kernel/irq.h"
 #include "cmdeck/kernel/mmu.h"
+#include "cmdeck/kernel/process.h"
 #include "cmdeck/kernel/smp.h"
 #include "cmdeck/kernel/spinlock.h"
 #include "cmdeck/kernel/tls.h"
@@ -113,6 +114,7 @@ struct alignas(64) KThread {
     u32 quantum_ticks_left = kDefaultQuantumTicks;
     u64 affinity_mask = Limits<u64>::kMax;
     u64 stack_top = 0u;
+    usize stack_page_count = 0u;
     GuardedAllocation stack{};
     TlsBlock tls{};
     ThreadStartFn entry_fn = nullptr;
@@ -139,6 +141,11 @@ struct alignas(64) KThread {
     u64 sleep_deadline_ns = 0u;
     KThread* sleep_prev = nullptr;
     KThread* sleep_next = nullptr;
+
+    // Global intrusive list of all live threads (protected by g_sched_lock).
+    KThread* all_prev = nullptr;
+    KThread* all_next = nullptr;
+    bool in_all_list = false;
 
     WaitQueue join_wq{};
 };
@@ -168,6 +175,39 @@ constinit Atomic<u64> g_next_sleep_deadline_ns{0u};
 
 constinit KThread* g_zombie_reap_list = nullptr;
 constinit Atomic<bool> g_has_zombies{false};
+
+constinit KThread* g_all_threads_head = nullptr;
+constinit KThread* g_all_threads_tail = nullptr;
+
+void link_all_thread_locked(KThread* t) noexcept {
+    if (!t || t->in_all_list) return;
+    t->all_prev = g_all_threads_tail;
+    t->all_next = nullptr;
+    if (g_all_threads_tail) {
+        g_all_threads_tail->all_next = t;
+    } else {
+        g_all_threads_head = t;
+    }
+    g_all_threads_tail = t;
+    t->in_all_list = true;
+}
+
+void unlink_all_thread_locked(KThread* t) noexcept {
+    if (!t || !t->in_all_list) return;
+    if (t->all_prev) {
+        t->all_prev->all_next = t->all_next;
+    } else {
+        g_all_threads_head = t->all_next;
+    }
+    if (t->all_next) {
+        t->all_next->all_prev = t->all_prev;
+    } else {
+        g_all_threads_tail = t->all_prev;
+    }
+    t->all_prev = nullptr;
+    t->all_next = nullptr;
+    t->in_all_list = false;
+}
 
 struct alignas(kCacheLineSize) FutexWaitBucket {
     KThread* head = nullptr;
@@ -658,6 +698,7 @@ void destroy_thread_resources(KThread* t) noexcept {
             return ga_res.error();
         }
         t->stack = ga_res.value();
+        t->stack_page_count = stack_pages;
         t->owns_guarded_stack = true;
         const u64 top = t->stack.usable_va + as<u64>(stack_pages) * as<u64>(kPageSize);
         arch_init_thread_context(t, top);
@@ -751,6 +792,14 @@ Error sched_init(PageBitmapAllocator& pages) noexcept {
     bsp_idle->affinity_mask = u64{1} << 0u;
     cpu_by_id(0u).idle_thread = bsp_idle;
     cpu_by_id(0u).current_thread = main_t;
+    {
+        const IrqState saved = local_irq_save();
+        g_sched_lock.lock();
+        link_all_thread_locked(main_t);
+        link_all_thread_locked(bsp_idle);
+        g_sched_lock.unlock();
+        local_irq_restore(saved);
+    }
 
     // 3. Allocate idle thread control blocks for every online AP (they reuse their existing Guard-Paged AP stacks).
     const u32 n = online_cpu_count();
@@ -767,6 +816,13 @@ Error sched_init(PageBitmapAllocator& pages) noexcept {
         ap_idle->priority = SchedPriority::Idle;
         ap_idle->affinity_mask = u64{1} << i;
         cpu_by_id(i).idle_thread = ap_idle;
+        {
+            const IrqState saved = local_irq_save();
+            g_sched_lock.lock();
+            link_all_thread_locked(ap_idle);
+            g_sched_lock.unlock();
+            local_irq_restore(saved);
+        }
     }
 
     g_active_threads.store(1u, MemoryOrder::Release);
@@ -788,6 +844,31 @@ SchedStats sched_stats() noexcept {
         g_active_threads.load(MemoryOrder::Acquire),
         g_ready_count.load(MemoryOrder::Acquire),
     };
+}
+
+usize sched_list_threads(MutArrayRef<SchedThreadInfo> out) noexcept {
+    if (out.empty() || !g_sched_active.load(MemoryOrder::Acquire)) {
+        return 0u;
+    }
+    usize count = 0u;
+    const IrqState saved = local_irq_save();
+    g_sched_lock.lock();
+    const KThread* cur = g_all_threads_head;
+    while (cur && count < out.size()) {
+        SchedThreadInfo& dst = out[count++];
+        dst.tid = cur->tid;
+        dst.name.assign(cur->name.as_ref());
+        dst.state = from_underlying<SchedThreadState>(to_underlying(cur->state));
+        dst.priority = cur->priority;
+        dst.is_idle = cur->is_idle;
+        dst.affinity_mask = cur->affinity_mask;
+        dst.stack_pages = cur->stack_page_count;
+        dst.user_pid = (cur->user_process != nullptr) ? process_handle_pid(cur->user_process) : 0u;
+        cur = cur->all_next;
+    }
+    g_sched_lock.unlock();
+    local_irq_restore(saved);
+    return count;
 }
 
 [[noreturn]] void sched_ap_idle_loop() noexcept {
@@ -965,6 +1046,11 @@ void sched_reap_detached() noexcept {
         list = g_zombie_reap_list;
         g_zombie_reap_list = nullptr;
         g_has_zombies.store(false, MemoryOrder::Release);
+        KThread* ucur = list;
+        while (ucur) {
+            unlink_all_thread_locked(ucur);
+            ucur = ucur->rq_next;
+        }
         g_sched_lock.unlock();
         local_irq_restore(saved);
     }
@@ -1013,6 +1099,7 @@ Result<u64> sched_spawn_thread_ex(ThreadStartFn fn, void* arg, const SchedThread
     {
         const IrqState saved = local_irq_save();
         g_sched_lock.lock();
+        link_all_thread_locked(t);
         g_active_threads.fetch_add(1u, MemoryOrder::Release);
         enqueue_ready_locked(t);
         nudge = pick_cpu_for_thread_locked(t);
@@ -1113,6 +1200,7 @@ Error sched_join_thread(u64 handle) noexcept {
             return Error{ErrorCode::InvalidArgument, 0};
         }
         if (target->state == ThreadState::Exited) {
+            unlink_all_thread_locked(target);
             g_sched_lock.unlock();
             local_irq_restore(saved);
             break;

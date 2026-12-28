@@ -31,6 +31,25 @@ enum class SchedPriority : u8 {
     RealTime = 2,
 };
 
+enum class SchedThreadState : u8 {
+    Ready = 0,
+    Running = 1,
+    Blocked = 2,
+    Dying = 3,
+    Exited = 4,
+};
+
+struct SchedThreadInfo {
+    u64 tid = 0u;
+    FixedString<32> name{};
+    SchedThreadState state = SchedThreadState::Ready;
+    SchedPriority priority = SchedPriority::Normal;
+    bool is_idle = false;
+    u64 affinity_mask = 0u;
+    usize stack_pages = 0u;
+    u64 user_pid = 0u;
+};
+
 struct SchedThreadOptions {
     StringRef name{};
     usize stack_pages = 32u;
@@ -50,6 +69,7 @@ using ThreadStartFn = void (*)(void* arg) noexcept;
 [[nodiscard]] Error sched_init(PageBitmapAllocator& pages) noexcept;
 [[nodiscard]] bool sched_is_active() noexcept;
 [[nodiscard]] SchedStats sched_stats() noexcept;
+[[nodiscard]] usize sched_list_threads(MutArrayRef<SchedThreadInfo> out) noexcept;
 
 // Idle entry loop executed by APs after local GICC/LAPIC and timer startup.
 [[noreturn]] void sched_ap_idle_loop() noexcept;

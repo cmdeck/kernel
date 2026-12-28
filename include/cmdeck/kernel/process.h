@@ -27,6 +27,20 @@ struct UserProcessOutput {
     String stderr_text{};
 };
 
+struct UserProcessInfo {
+    u64 pid = 0u;
+    FixedString<64> name{};
+    FixedString<128> cwd{};
+    bool exited = false;
+    bool kill_requested = false;
+    i32 exit_code = -1;
+    u64 start_ns = 0u;
+    u64 end_ns = 0u;
+    usize mapped_pages = 0u;
+    usize stdout_bytes = 0u;
+    usize stderr_bytes = 0u;
+};
+
 #if defined(KEEL_FREESTANDING)
 void process_subsystem_init(PageBitmapAllocator& pages) noexcept;
 
@@ -42,6 +56,8 @@ void process_subsystem_init(PageBitmapAllocator& pages) noexcept;
 [[nodiscard]] Result<Optional<i32>> process_try_wait(void* proc_handle) noexcept;
 [[nodiscard]] Result<i32> process_wait_for_ms(void* proc_handle, u64 timeout_ms) noexcept;
 [[nodiscard]] Error process_kill_handle(void* proc_handle) noexcept;
+[[nodiscard]] Error process_kill_pid(u64 pid) noexcept;
+[[nodiscard]] usize process_list_all(MutArrayRef<UserProcessInfo> out) noexcept;
 [[nodiscard]] Result<UserProcessOutput> process_collect_output(void* proc_handle, Allocator* alloc = nullptr);
 void process_close_handle(void* proc_handle) noexcept;
 [[nodiscard]] usize process_active_count() noexcept;
