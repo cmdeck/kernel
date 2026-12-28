@@ -34,7 +34,7 @@ struct DeviceManagerConfig {
     bool init_input = true;
     bool mount_data_vfs = true;
     bool format_blank_data_disk = false; // Strictly opt-in via format_blank_data=1
-    bool autoload_kmods = true;
+    bool autoload_drivers = true;
     bool init_network = false;
     u32 dhcp_timeout_ms = 2500u;
 };
@@ -81,7 +81,7 @@ using TouchpadCountFn = usize (*)(void* ctx) noexcept;
 #if defined(KEEL_FREESTANDING)
 
 // Pure microkernel hardware/service orchestrator replacing monolithic SystemSession.
-// Zero vendor drivers live here: drivers in cmdeck/drivers (builtin or *.kmod) register
+// Zero vendor drivers live here: drivers in cmdeck/drivers (builtin or *.drv) register
 // devices via CmdeckKernelApi / DeviceManager methods.
 class DeviceManager {
 public:
@@ -181,7 +181,7 @@ public:
     void start_network_async(StringRef cmdline, u32 dhcp_timeout_ms = 2500u) noexcept;
     [[nodiscard]] Error reconfigure_network_ipv4(StringRef ip_cidr_or_dhcp, u32 dhcp_timeout_ms = 2500u) noexcept;
 
-    // --- Custom driver ABI service bus (for driver <-> driver / .kmod registration) ---
+    // --- Custom driver ABI service bus (for driver <-> driver / .drv registration) ---
     [[nodiscard]] Error register_service(StringRef name, void* ptr) noexcept;
     [[nodiscard]] void* query_service(StringRef name) const noexcept;
 
@@ -190,8 +190,8 @@ public:
     void write_boot_diagnostics(StringRef app_name, StringRef renderer_name) noexcept;
     void flush_boot_log() noexcept;
 
-    // --- Dynamic .kmod auto-loader from /data/modules ---
-    [[nodiscard]] usize autoload_modules_from_dir(StringRef dir_path = "/data/modules") noexcept;
+    // --- Dynamic .drv auto-loader from /data/drivers ---
+    [[nodiscard]] usize autoload_drivers_from_dir(StringRef dir_path = "/data/drivers") noexcept;
 
 private:
     struct DiskSlot {

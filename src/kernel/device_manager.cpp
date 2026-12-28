@@ -11,7 +11,7 @@
 #include "cmdeck/kernel/exfat.h"
 #include "cmdeck/kernel/fat32.h"
 #include "cmdeck/kernel/fdt.h"
-#include "cmdeck/kernel/kmod.h"
+#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/mmu.h"
 #include "cmdeck/kernel/net_stack.h"
 #include "cmdeck/kernel/sched.h"
@@ -240,7 +240,7 @@ void DeviceManager::init_kernel_api() noexcept {
     m_driver_abi.vfs_free_buf = &abi_vfs_free_buf;
     m_driver_abi.register_service = &abi_register_service;
     m_driver_abi.query_service = &abi_query_service;
-    kmod_set_kernel_api(&m_driver_abi);
+    drv_set_kernel_api(&m_driver_abi);
 }
 
 const AcpiInfo* DeviceManager::acpi_info() const noexcept {
@@ -335,9 +335,9 @@ Error DeviceManager::init(PageBitmapAllocator& phys_pages,
         keel::discard(ensure_gles3_driver(1u));
     }
 
-    // Phase C: dynamically load signed *.kmod modules from /data/modules.
-    if (cfg.autoload_kmods && m_data_mounted) {
-        keel::discard(autoload_modules_from_dir("/data/modules"));
+    // Phase C: dynamically load signed *.drv drivers from /data/drivers.
+    if (cfg.autoload_drivers && m_data_mounted) {
+        keel::discard(autoload_drivers_from_dir("/data/drivers"));
     }
 
     if (cfg.init_network) {
@@ -607,7 +607,7 @@ bool DeviceManager::mount_registered_disks(bool format_blank_data_disk) noexcept
                     }
                 }
                 if (freshly_formatted) {
-                    keel::discard(fs_create_dirs("/data/modules"));
+                    keel::discard(fs_create_dirs("/data/drivers"));
                     keel::discard(fs_create_dirs("/data/apps"));
                     keel::discard(fs_create_dirs("/data/scripts"));
                     keel::discard(fs_create_dirs("/data/etc"));
@@ -1020,10 +1020,10 @@ LaptopTelemetrySnapshot DeviceManager::laptop_telemetry() const noexcept {
     return sample_laptop_telemetry(bl);
 }
 
-usize DeviceManager::autoload_modules_from_dir(StringRef dir_path) noexcept {
+usize DeviceManager::autoload_drivers_from_dir(StringRef dir_path) noexcept {
     Array<String> found_paths{};
     const Error re = kernel_vfs().read_dir(dir_path, [&](const FsDirItem& ent) -> bool {
-        if (ent.is_file && is_kmod_path(ent.name)) {
+        if (ent.is_file && is_drv_path(ent.name)) {
             String full_path{};
             full_path.append(dir_path);
             if (!dir_path.empty() && dir_path.back() != '/') full_path.push_back('/');
@@ -1036,12 +1036,12 @@ usize DeviceManager::autoload_modules_from_dir(StringRef dir_path) noexcept {
     usize loaded = 0u;
     for (usize i = 0u; i < found_paths.size(); ++i) {
         const StringRef p = found_paths[i].as_ref();
-        auto lr = kmod_load_file(p, kKmodFlagGlobal);
+        auto lr = drv_load_file(p, kDrvFlagGlobal);
         if (lr.is_ok()) {
             ++loaded;
-            keel::println("[CMDECK] Loaded module: {}", p);
+            keel::println("[CMDECK] Loaded driver: {}", p);
         } else {
-            keel::println("[CMDECK] Module load failed: {} (code={})",
+            keel::println("[CMDECK] Driver load failed: {} (code={})",
                           p, as<i32>(lr.error().code));
         }
     }
@@ -1151,7 +1151,7 @@ void DeviceManager::shutdown() noexcept {
     m_has_fb = false;
     m_pages = nullptr;
     if (g_abi_dm == this) {
-        kmod_set_kernel_api(nullptr);
+        drv_set_kernel_api(nullptr);
         g_abi_dm = nullptr;
     }
     m_initialized = false;

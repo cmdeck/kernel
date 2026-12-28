@@ -988,7 +988,7 @@ Result<void*> process_spawn_elf(ByteRef elf_bytes,
     // Caller holds ref 1; spawned thread holds ref 2.
     process_retain(p);
     g_active_procs.fetch_add(1u, MemoryOrder::Release);
-    const StringRef tname = (!argv.empty() && !argv[0].empty()) ? argv[0] : StringRef("kapp");
+    const StringRef tname = (!argv.empty() && !argv[0].empty()) ? argv[0] : StringRef("app");
     auto tr = sched_spawn_thread(&user_thread_entry, p, tname, 32u);
     if (tr.is_err()) {
         g_active_procs.fetch_sub(1u, MemoryOrder::Release);

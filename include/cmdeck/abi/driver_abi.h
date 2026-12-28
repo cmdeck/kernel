@@ -56,7 +56,7 @@ struct CmdeckDriverDescriptor {
 
 } // namespace cmdeck
 
-#if defined(CMDECK_BUILDING_KMOD)
+#if defined(CMDECK_BUILDING_DRV)
 #define CMDECK_DRIVER(var_name, drv_class, drv_prio, drv_name, probe_fn, remove_fn)          \
     static const ::cmdeck::CmdeckDriverDescriptor kCmdeckDrvDesc_##var_name{                 \
         ::cmdeck::kCmdeckDriverAbiVersion,                                                   \
@@ -67,15 +67,15 @@ struct CmdeckDriverDescriptor {
         remove_fn,                                                                           \
     };                                                                                       \
     extern "C" CMDECK_ABI const ::cmdeck::CmdeckDriverDescriptor*                            \
-    cmdeck_kmod_descriptor() noexcept {                                                      \
+    cmdeck_driver_descriptor() noexcept {                                                    \
         return &kCmdeckDrvDesc_##var_name;                                                   \
     }                                                                                        \
     extern "C" CMDECK_ABI ::keel::i32                                                        \
-    cmdeck_kmod_init(const ::cmdeck::CmdeckKernelApi* api) noexcept {                        \
+    cmdeck_driver_init(const ::cmdeck::CmdeckKernelApi* api) noexcept {                      \
         return (probe_fn != nullptr) ? (*probe_fn)(api) : 0;                                 \
     }                                                                                        \
     extern "C" CMDECK_ABI void                                                               \
-    cmdeck_kmod_exit(const ::cmdeck::CmdeckKernelApi* api) noexcept {                        \
+    cmdeck_driver_exit(const ::cmdeck::CmdeckKernelApi* api) noexcept {                      \
         if (remove_fn != nullptr) {                                                          \
             (*remove_fn)(api);                                                               \
         }                                                                                    \

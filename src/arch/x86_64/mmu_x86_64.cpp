@@ -599,7 +599,7 @@ Error x86_64_init_mmu(PageBitmapAllocator& pages,
     }
 
     // Pre-allocate KernelVM PDPT + PD[0] + initial 8 MiB PT tables (4 x 2 MiB) so every
-    // cloned user PML4 shares KernelVM and early thread/kmod stacks don't lazily fault-in PTs.
+    // cloned user PML4 shares KernelVM and early thread/drv stacks don't lazily fault-in PTs.
     {
         u64* pml4 = table_virt(g_pml4_phys);
         const usize kvm_idx = pt_index(kKernelVmBase, 0u);

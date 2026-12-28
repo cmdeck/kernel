@@ -1,4 +1,4 @@
-#include "cmdeck/kernel/kmod.h"
+#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/arch.h"
 #include "cmdeck/kernel/elf.h"
 #include "cmdeck/kernel/mmu.h"
@@ -7,7 +7,7 @@
 #include "keel/fs.h"
 #include "keel/time.h"
 #if defined(KEEL_BARE_HAS_KEEL_CRYPTO) || defined(CMDECK_HAS_KEEL_CRYPTO)
-#include "cmdeck/kernel/kmod_dev_key.h"
+#include "cmdeck/kernel/drv_dev_key.h"
 #include "keel/crypto/curve25519.h"
 #endif
 
@@ -16,7 +16,7 @@ using namespace keel;
 
 namespace {
 
-constexpr u8 kKmodSigMagic[8] = {'K', 'M', 'O', 'D', 'S', 'I', 'G', '1'};
+constexpr u8 kDrvSigMagic[8] = {'D', 'R', 'V', 'S', 'I', 'G', '0', '1'};
 constexpr usize kMaxKernelSymbols = 64u;
 
 struct TrustedKeySlot {
@@ -32,8 +32,8 @@ struct KernelSymEntry {
 };
 
 constinit IrqSpinLock g_keyring_lock{};
-constinit KmodEd25519VerifyFn g_verify_fn = nullptr;
-constinit TrustedKeySlot g_trusted_keys[kKmodMaxTrustedKeys]{};
+constinit DrvEd25519VerifyFn g_verify_fn = nullptr;
+constinit TrustedKeySlot g_trusted_keys[kDrvMaxTrustedKeys]{};
 
 constinit IrqSpinLock g_ksym_lock{};
 constinit KernelSymEntry g_kernel_syms[kMaxKernelSymbols]{};
@@ -60,20 +60,20 @@ void write_le64_k(u8* p, u64 v) noexcept {
 
 } // namespace
 
-void kmod_set_ed25519_verifier(KmodEd25519VerifyFn verify_fn) noexcept {
+void drv_set_ed25519_verifier(DrvEd25519VerifyFn verify_fn) noexcept {
     IrqSpinLockGuard guard(g_keyring_lock);
     g_verify_fn = verify_fn;
 }
 
-Error kmod_add_trusted_key(u32 key_id, const StaticArray<u8, 32>& pub_key) noexcept {
+Error drv_add_trusted_key(u32 key_id, const StaticArray<u8, 32>& pub_key) noexcept {
     IrqSpinLockGuard guard(g_keyring_lock);
-    for (usize i = 0u; i < kKmodMaxTrustedKeys; ++i) {
+    for (usize i = 0u; i < kDrvMaxTrustedKeys; ++i) {
         if (g_trusted_keys[i].used && g_trusted_keys[i].key_id == key_id) {
             g_trusted_keys[i].pub_key = pub_key;
             return Error::ok();
         }
     }
-    for (usize i = 0u; i < kKmodMaxTrustedKeys; ++i) {
+    for (usize i = 0u; i < kDrvMaxTrustedKeys; ++i) {
         if (!g_trusted_keys[i].used) {
             g_trusted_keys[i].used = true;
             g_trusted_keys[i].key_id = key_id;
@@ -84,41 +84,41 @@ Error kmod_add_trusted_key(u32 key_id, const StaticArray<u8, 32>& pub_key) noexc
     return Error{ErrorCode::Overflow, 0};
 }
 
-void kmod_clear_trusted_keys() noexcept {
+void drv_clear_trusted_keys() noexcept {
     IrqSpinLockGuard guard(g_keyring_lock);
-    for (usize i = 0u; i < kKmodMaxTrustedKeys; ++i) {
+    for (usize i = 0u; i < kDrvMaxTrustedKeys; ++i) {
         g_trusted_keys[i].used = false;
         g_trusted_keys[i].key_id = 0u;
         g_trusted_keys[i].pub_key.fill(0u);
     }
 }
 
-Result<ByteRef> kmod_verify_signed_image(ByteRef signed_blob) noexcept {
-    if (signed_blob.size() < kKmodSigTrailerBytes) {
+Result<ByteRef> drv_verify_signed_image(ByteRef signed_blob) noexcept {
+    if (signed_blob.size() < kDrvSigTrailerBytes) {
         return Error{ErrorCode::VerificationFailed, 0};
     }
-    const usize payload_len = signed_blob.size() - kKmodSigTrailerBytes;
+    const usize payload_len = signed_blob.size() - kDrvSigTrailerBytes;
     const u8* trailer = signed_blob.data() + payload_len;
-    if (mem_cmp(trailer + 80u, kKmodSigMagic, sizeof(kKmodSigMagic)) != 0) {
+    if (mem_cmp(trailer + 80u, kDrvSigMagic, sizeof(kDrvSigMagic)) != 0) {
         return Error{ErrorCode::VerificationFailed, 0};
     }
     const u64 elf_size = read_le64_k(trailer + 0u);
     const u32 key_id = read_le32_k(trailer + 8u);
     const u32 alg = read_le32_k(trailer + 12u);
-    if (elf_size != as<u64>(payload_len) || alg != kKmodSigAlgEd25519 || payload_len < sizeof(Elf64Ehdr)) {
+    if (elf_size != as<u64>(payload_len) || alg != kDrvSigAlgEd25519 || payload_len < sizeof(Elf64Ehdr)) {
         return Error{ErrorCode::VerificationFailed, 0};
     }
 
     StaticArray<u8, 64> sig{};
     mem_copy(sig.data(), trailer + 16u, 64u);
 
-    KmodEd25519VerifyFn vfn = nullptr;
+    DrvEd25519VerifyFn vfn = nullptr;
     StaticArray<u8, 32> pub{};
     bool key_found = false;
     {
         IrqSpinLockGuard guard(g_keyring_lock);
         vfn = g_verify_fn;
-        for (usize i = 0u; i < kKmodMaxTrustedKeys; ++i) {
+        for (usize i = 0u; i < kDrvMaxTrustedKeys; ++i) {
             if (g_trusted_keys[i].used && g_trusted_keys[i].key_id == key_id) {
                 pub = g_trusted_keys[i].pub_key;
                 key_found = true;
@@ -136,9 +136,9 @@ Result<ByteRef> kmod_verify_signed_image(ByteRef signed_blob) noexcept {
     return ByteRef(signed_blob.data(), payload_len);
 }
 
-Result<Array<u8>> kmod_sign_image_with(ByteRef raw_elf,
+Result<Array<u8>> drv_sign_image_with(ByteRef raw_elf,
                                        u32 key_id,
-                                       KmodEd25519SignFn sign_fn,
+                                       DrvEd25519SignFn sign_fn,
                                        const StaticArray<u8, 32>& secret_seed,
                                        Allocator* alloc) {
     if (!sign_fn || raw_elf.size() < sizeof(Elf64Ehdr)) {
@@ -149,18 +149,18 @@ Result<Array<u8>> kmod_sign_image_with(ByteRef raw_elf,
 
     Allocator* a = alloc ? alloc : default_allocator();
     Array<u8> out(a);
-    out.resize(raw_elf.size() + kKmodSigTrailerBytes);
+    out.resize(raw_elf.size() + kDrvSigTrailerBytes);
     mem_copy(out.data(), raw_elf.data(), raw_elf.size());
     u8* trailer = out.data() + raw_elf.size();
     write_le64_k(trailer + 0u, as<u64>(raw_elf.size()));
     write_le32_k(trailer + 8u, key_id);
-    write_le32_k(trailer + 12u, kKmodSigAlgEd25519);
+    write_le32_k(trailer + 12u, kDrvSigAlgEd25519);
     mem_copy(trailer + 16u, sig.data(), 64u);
-    mem_copy(trailer + 80u, kKmodSigMagic, sizeof(kKmodSigMagic));
+    mem_copy(trailer + 80u, kDrvSigMagic, sizeof(kDrvSigMagic));
     return out;
 }
 
-Error kmod_register_symbol(StringRef name, void* addr) noexcept {
+Error drv_register_symbol(StringRef name, void* addr) noexcept {
     if (name.empty() || !addr) return Error{ErrorCode::InvalidArgument, 0};
     IrqSpinLockGuard guard(g_ksym_lock);
     for (usize i = 0u; i < kMaxKernelSymbols; ++i) {
@@ -180,7 +180,7 @@ Error kmod_register_symbol(StringRef name, void* addr) noexcept {
     return Error{ErrorCode::Overflow, 0};
 }
 
-void* kmod_find_kernel_symbol(StringRef name) noexcept {
+void* drv_find_kernel_symbol(StringRef name) noexcept {
     IrqSpinLockGuard guard(g_ksym_lock);
     for (usize i = 0u; i < kMaxKernelSymbols; ++i) {
         if (g_kernel_syms[i].used && g_kernel_syms[i].name.as_ref() == name) {
@@ -194,14 +194,14 @@ void* kmod_find_kernel_symbol(StringRef name) noexcept {
 
 namespace {
 
-using KmodInitFiniFn = void (CMDECK_ABI*)();
-using KmodDtorFn = void (CMDECK_ABI*)(void*);
-using KmodDescriptorFn = const CmdeckDriverDescriptor* (CMDECK_ABI*)() noexcept;
-using KmodEntryInitFn = i32 (CMDECK_ABI*)(const CmdeckKernelApi* api) noexcept;
-using KmodEntryExitFn = void (CMDECK_ABI*)(const CmdeckKernelApi* api) noexcept;
+using DrvInitFiniFn = void (CMDECK_ABI*)();
+using DrvDtorFn = void (CMDECK_ABI*)(void*);
+using DrvDescriptorFn = const CmdeckDriverDescriptor* (CMDECK_ABI*)() noexcept;
+using DrvEntryInitFn = i32 (CMDECK_ABI*)(const CmdeckKernelApi* api) noexcept;
+using DrvEntryExitFn = void (CMDECK_ABI*)(const CmdeckKernelApi* api) noexcept;
 
-struct KmodAtexitEntry {
-    KmodDtorFn fn = nullptr;
+struct DrvAtexitEntry {
+    DrvDtorFn fn = nullptr;
     void* arg = nullptr;
 };
 
@@ -213,22 +213,22 @@ struct LoadedModule {
     u16 driver_class = 0u;
     u64 vm_base = 0u;
     usize vm_total_pages = 0u;
-    KmodVmLayout layout{};
+    DrvVmLayout layout{};
     Elf64ParsedImage img{};
     u64 load_bias = 0u;
     u32 ref_count = 1u;
     u64* mapped_phys_pages = nullptr;
     usize mapped_page_count = 0u;
-    StaticArray<KmodAtexitEntry, 16> atexit_entries{};
+    StaticArray<DrvAtexitEntry, 16> atexit_entries{};
     usize atexit_count = 0u;
-    KmodEntryExitFn exit_fn = nullptr;
+    DrvEntryExitFn exit_fn = nullptr;
 };
 
 constexpr usize kMaxLoadedModules = 16u;
-constinit PageBitmapAllocator* g_kmod_pages = nullptr;
+constinit PageBitmapAllocator* g_drv_pages = nullptr;
 constinit const CmdeckKernelApi* g_kernel_api = nullptr;
-constinit Atomic<u64> g_kmod_lifecycle_mu{0u};
-constinit IrqSpinLock g_kmod_list_lock{};
+constinit Atomic<u64> g_drv_lifecycle_mu{0u};
+constinit IrqSpinLock g_drv_list_lock{};
 constinit LoadedModule g_modules[kMaxLoadedModules]{};
 constinit LoadedModule* g_initializing_mod = nullptr;
 
@@ -240,54 +240,54 @@ bool crypto_ed25519_verify_adapter(const StaticArray<u8, 32>& pub_key,
 }
 #endif
 
-struct KmodLifecycleGuard {
-    KmodLifecycleGuard() noexcept { detail::bare_mutex_lock(g_kmod_lifecycle_mu); }
-    ~KmodLifecycleGuard() noexcept { detail::bare_mutex_unlock(g_kmod_lifecycle_mu); }
-    KmodLifecycleGuard(const KmodLifecycleGuard&) = delete;
-    KmodLifecycleGuard& operator=(const KmodLifecycleGuard&) = delete;
+struct DrvLifecycleGuard {
+    DrvLifecycleGuard() noexcept { detail::bare_mutex_lock(g_drv_lifecycle_mu); }
+    ~DrvLifecycleGuard() noexcept { detail::bare_mutex_unlock(g_drv_lifecycle_mu); }
+    DrvLifecycleGuard(const DrvLifecycleGuard&) = delete;
+    DrvLifecycleGuard& operator=(const DrvLifecycleGuard&) = delete;
 };
 
 // Built-in kernel export wrappers using CMDECK_ABI (sysv_abi on x86_64).
-CMDECK_ABI void kmod_exp_console_write(const char* ptr, usize len) noexcept {
+CMDECK_ABI void drv_exp_console_write(const char* ptr, usize len) noexcept {
     if (ptr && len > 0u) {
         console_write(StringRef(ptr, len));
     }
 }
 
-CMDECK_ABI void* kmod_exp_alloc(usize size, usize align) noexcept {
+CMDECK_ABI void* drv_exp_alloc(usize size, usize align) noexcept {
     return default_allocator()->try_alloc_bytes(size, align);
 }
 
-CMDECK_ABI void kmod_exp_free(void* ptr, usize size, usize align) noexcept {
+CMDECK_ABI void drv_exp_free(void* ptr, usize size, usize align) noexcept {
     if (ptr && size > 0u) {
         default_allocator()->free_bytes(ptr, size, align);
     }
 }
 
-CMDECK_ABI u64 kmod_exp_monotonic_ns() noexcept {
+CMDECK_ABI u64 drv_exp_monotonic_ns() noexcept {
     return monotonic_ns();
 }
 
-CMDECK_ABI void* kmod_exp_memcpy(void* dst, const void* src, usize n) noexcept {
+CMDECK_ABI void* drv_exp_memcpy(void* dst, const void* src, usize n) noexcept {
     mem_copy(dst, src, n);
     return dst;
 }
 
-CMDECK_ABI void* kmod_exp_memmove(void* dst, const void* src, usize n) noexcept {
+CMDECK_ABI void* drv_exp_memmove(void* dst, const void* src, usize n) noexcept {
     mem_move(dst, src, n);
     return dst;
 }
 
-CMDECK_ABI void* kmod_exp_memset(void* dst, i32 val, usize n) noexcept {
+CMDECK_ABI void* drv_exp_memset(void* dst, i32 val, usize n) noexcept {
     mem_set(dst, val, n);
     return dst;
 }
 
-CMDECK_ABI i32 kmod_exp_memcmp(const void* a, const void* b, usize n) noexcept {
+CMDECK_ABI i32 drv_exp_memcmp(const void* a, const void* b, usize n) noexcept {
     return mem_cmp(a, b, n);
 }
 
-CMDECK_ABI usize kmod_exp_strlen(const char* s) noexcept {
+CMDECK_ABI usize drv_exp_strlen(const char* s) noexcept {
     if (!s) return 0u;
     usize len = 0u;
     while (s[len] != '\0') ++len;
@@ -301,11 +301,11 @@ template <typename Fn>
     return out;
 }
 
-CMDECK_ABI i32 kmod_exp_cxa_atexit(KmodDtorFn dtor, void* arg, void* dso_handle) noexcept {
+CMDECK_ABI i32 drv_exp_cxa_atexit(DrvDtorFn dtor, void* arg, void* dso_handle) noexcept {
     if (!dtor) return -1;
     const u64 dso_va = as<u64>(reinterpret_cast<usize>(dso_handle));
     const u64 dtor_va = as<u64>(reinterpret_cast<usize>(fn_to_void(dtor)));
-    IrqSpinLockGuard guard(g_kmod_list_lock);
+    IrqSpinLockGuard guard(g_drv_list_lock);
     LoadedModule* target = nullptr;
     for (usize i = 0u; i < kMaxLoadedModules; ++i) {
         if (!g_modules[i].used) continue;
@@ -322,7 +322,7 @@ CMDECK_ABI i32 kmod_exp_cxa_atexit(KmodDtorFn dtor, void* arg, void* dso_handle)
     if (!target || target->atexit_count >= target->atexit_entries.size()) {
         return -1;
     }
-    target->atexit_entries[target->atexit_count++] = KmodAtexitEntry{dtor, arg};
+    target->atexit_entries[target->atexit_count++] = DrvAtexitEntry{dtor, arg};
     return 0;
 }
 
@@ -342,12 +342,12 @@ CMDECK_ABI i32 kmod_exp_cxa_atexit(KmodDtorFn dtor, void* arg, void* dso_handle)
 }
 
 void unmap_and_free_module(LoadedModule& mod) noexcept {
-    if (g_kmod_pages && mod.layout.load_base_va != 0u) {
+    if (g_drv_pages && mod.layout.load_base_va != 0u) {
         for (usize i = 0u; i < mod.mapped_page_count; ++i) {
             const u64 va = mod.layout.load_base_va + as<u64>(i) * as<u64>(kPageSize);
             keel::discard(mmu_unmap_page(va));
             if (mod.mapped_phys_pages && mod.mapped_phys_pages[i] != 0u) {
-                keel::discard(g_kmod_pages->free_pages(mod.mapped_phys_pages[i], 1u));
+                keel::discard(g_drv_pages->free_pages(mod.mapped_phys_pages[i], 1u));
             }
         }
     }
@@ -367,7 +367,7 @@ void unmap_and_free_module(LoadedModule& mod) noexcept {
     mod.mod_name.clear();
     mod.path.clear();
     mod.driver_class = 0u;
-    mod.layout = KmodVmLayout{};
+    mod.layout = DrvVmLayout{};
     mod.mapped_page_count = 0u;
     mod.ref_count = 0u;
     mod.atexit_count = 0u;
@@ -398,38 +398,38 @@ void unmap_and_free_module(LoadedModule& mod) noexcept {
 
 } // namespace
 
-void kmod_init(PageBitmapAllocator& pages) noexcept {
-    g_kmod_pages = &pages;
+void drv_loader_init(PageBitmapAllocator& pages) noexcept {
+    g_drv_pages = &pages;
 #if defined(KEEL_BARE_HAS_KEEL_CRYPTO) || defined(CMDECK_HAS_KEEL_CRYPTO)
-    kmod_set_ed25519_verifier(&crypto_ed25519_verify_adapter);
-    keel::discard(kmod_add_trusted_key(kCmdeckDevKeyId, kCmdeckDevPubKey));
+    drv_set_ed25519_verifier(&crypto_ed25519_verify_adapter);
+    keel::discard(drv_add_trusted_key(kCmdeckDevKeyId, kCmdeckDevPubKey));
 #endif
-    keel::discard(kmod_register_symbol("kmod_console_write", fn_to_void(&kmod_exp_console_write)));
-    keel::discard(kmod_register_symbol("kmod_alloc", fn_to_void(&kmod_exp_alloc)));
-    keel::discard(kmod_register_symbol("kmod_free", fn_to_void(&kmod_exp_free)));
-    keel::discard(kmod_register_symbol("kmod_monotonic_ns", fn_to_void(&kmod_exp_monotonic_ns)));
-    keel::discard(kmod_register_symbol("memcpy", fn_to_void(&kmod_exp_memcpy)));
-    keel::discard(kmod_register_symbol("memmove", fn_to_void(&kmod_exp_memmove)));
-    keel::discard(kmod_register_symbol("memset", fn_to_void(&kmod_exp_memset)));
-    keel::discard(kmod_register_symbol("memcmp", fn_to_void(&kmod_exp_memcmp)));
-    keel::discard(kmod_register_symbol("strlen", fn_to_void(&kmod_exp_strlen)));
-    keel::discard(kmod_register_symbol("__cxa_atexit", fn_to_void(&kmod_exp_cxa_atexit)));
+    keel::discard(drv_register_symbol("drv_console_write", fn_to_void(&drv_exp_console_write)));
+    keel::discard(drv_register_symbol("drv_alloc", fn_to_void(&drv_exp_alloc)));
+    keel::discard(drv_register_symbol("drv_free", fn_to_void(&drv_exp_free)));
+    keel::discard(drv_register_symbol("drv_monotonic_ns", fn_to_void(&drv_exp_monotonic_ns)));
+    keel::discard(drv_register_symbol("memcpy", fn_to_void(&drv_exp_memcpy)));
+    keel::discard(drv_register_symbol("memmove", fn_to_void(&drv_exp_memmove)));
+    keel::discard(drv_register_symbol("memset", fn_to_void(&drv_exp_memset)));
+    keel::discard(drv_register_symbol("memcmp", fn_to_void(&drv_exp_memcmp)));
+    keel::discard(drv_register_symbol("strlen", fn_to_void(&drv_exp_strlen)));
+    keel::discard(drv_register_symbol("__cxa_atexit", fn_to_void(&drv_exp_cxa_atexit)));
 }
 
-void kmod_set_kernel_api(const CmdeckKernelApi* api) noexcept {
-    IrqSpinLockGuard guard(g_kmod_list_lock);
+void drv_set_kernel_api(const CmdeckKernelApi* api) noexcept {
+    IrqSpinLockGuard guard(g_drv_list_lock);
     g_kernel_api = api;
 }
 
-Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, u32 flags) noexcept {
-    if (!g_kmod_pages || !mmu_is_active()) {
+Result<void*> drv_load_from_bytes(ByteRef signed_blob, StringRef logical_path, u32 flags) noexcept {
+    if (!g_drv_pages || !mmu_is_active()) {
         return Error{ErrorCode::NotSupported, 0};
     }
 
-    KmodLifecycleGuard lifecycle_lk{};
+    DrvLifecycleGuard lifecycle_lk{};
 
     // 1. Fail-closed Ed25519 signature verification BEFORE parsing or deduplicating untrusted ELF bytes.
-    const auto ver = kmod_verify_signed_image(signed_blob);
+    const auto ver = drv_verify_signed_image(signed_blob);
     if (ver.is_err()) {
         return ver.error();
     }
@@ -437,11 +437,11 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
 
     // Reuse already-loaded module by logical path with ref_count increment (dlopen semantics).
     if (!logical_path.empty()) {
-        IrqSpinLockGuard guard(g_kmod_list_lock);
+        IrqSpinLockGuard guard(g_drv_list_lock);
         for (usize i = 0u; i < kMaxLoadedModules; ++i) {
             if (g_modules[i].used && g_modules[i].path.as_ref() == logical_path) {
                 ++g_modules[i].ref_count;
-                if ((flags & kKmodFlagGlobal) != 0u) {
+                if ((flags & kDrvFlagGlobal) != 0u) {
                     g_modules[i].is_global = true;
                 }
                 return static_cast<void*>(&g_modules[i]);
@@ -459,7 +459,7 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
     // 3. Allocate module slot and reserve KernelVM range with unmapped head & tail guard pages.
     LoadedModule* mod = nullptr;
     {
-        IrqSpinLockGuard guard(g_kmod_list_lock);
+        IrqSpinLockGuard guard(g_drv_list_lock);
         for (usize i = 0u; i < kMaxLoadedModules; ++i) {
             if (!g_modules[i].used) {
                 mod = &g_modules[i];
@@ -484,7 +484,7 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
         return Error{ErrorCode::OutOfRange, 0};
     }
 
-    mod->is_global = (flags & kKmodFlagGlobal) != 0u;
+    mod->is_global = (flags & kDrvFlagGlobal) != 0u;
     mod->path.assign(logical_path);
     mod->vm_base = vm_base;
     mod->vm_total_pages = total_vm_pages;
@@ -503,7 +503,7 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
 
     // 4. Allocate & map interior pages as RW+NX while copying & relocating.
     for (usize i = 0u; i < img.span_pages; ++i) {
-        const u64 pa = g_kmod_pages->alloc_page();
+        const u64 pa = g_drv_pages->alloc_page();
         if (pa == 0u) {
             unmap_and_free_module(*mod);
             return Error{ErrorCode::OutOfRange, 0};
@@ -544,7 +544,7 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
         return reinterpret_cast<u8*>(as<usize>(mod->load_bias + rel_va));
     };
     auto resolve_ext = [&](StringRef sym_name) -> void* {
-        if (void* k = kmod_find_kernel_symbol(sym_name)) return k;
+        if (void* k = drv_find_kernel_symbol(sym_name)) return k;
         return lookup_global_module_symbol(sym_name);
     };
     const Error rerr = apply_elf64_relocations(img, mod->load_bias, map_vaddr, resolve_ext);
@@ -602,7 +602,7 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
         const auto* fns = reinterpret_cast<const u64*>(as<usize>(mod->load_bias + img.init_array_vaddr));
         for (usize i = 0u; i < count; ++i) {
             if (fns[i] != 0u) {
-                KmodInitFiniFn fn = nullptr;
+                DrvInitFiniFn fn = nullptr;
                 const u64 raw_fn = fns[i];
                 mem_copy(&fn, &raw_fn, sizeof(fn));
                 if (fn) fn();
@@ -611,9 +611,9 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
         g_initializing_mod = nullptr;
     }
 
-    // 10. Query CMDECK_ABI driver descriptor & invoke cmdeck_kmod_init(&api) when exported.
-    if (void* desc_sym = lookup_elf64_export_symbol(mod->img, mod->load_bias, "cmdeck_kmod_descriptor", map_vaddr)) {
-        KmodDescriptorFn desc_fn = nullptr;
+    // 10. Query CMDECK_ABI driver descriptor & invoke cmdeck_driver_init(&api) when exported.
+    if (void* desc_sym = lookup_elf64_export_symbol(mod->img, mod->load_bias, "cmdeck_driver_descriptor", map_vaddr)) {
+        DrvDescriptorFn desc_fn = nullptr;
         mem_copy(&desc_fn, &desc_sym, sizeof(desc_fn));
         if (desc_fn) {
             if (const CmdeckDriverDescriptor* desc = desc_fn()) {
@@ -628,11 +628,11 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
             }
         }
     }
-    if (void* exit_sym = lookup_elf64_export_symbol(mod->img, mod->load_bias, "cmdeck_kmod_exit", map_vaddr)) {
+    if (void* exit_sym = lookup_elf64_export_symbol(mod->img, mod->load_bias, "cmdeck_driver_exit", map_vaddr)) {
         mem_copy(&mod->exit_fn, &exit_sym, sizeof(mod->exit_fn));
     }
-    if (void* init_sym = lookup_elf64_export_symbol(mod->img, mod->load_bias, "cmdeck_kmod_init", map_vaddr)) {
-        KmodEntryInitFn init_fn = nullptr;
+    if (void* init_sym = lookup_elf64_export_symbol(mod->img, mod->load_bias, "cmdeck_driver_init", map_vaddr)) {
+        DrvEntryInitFn init_fn = nullptr;
         mem_copy(&init_fn, &init_sym, sizeof(init_fn));
         if (init_fn) {
             const i32 rc = init_fn(g_kernel_api);
@@ -650,15 +650,15 @@ Result<void*> kmod_load_from_bytes(ByteRef signed_blob, StringRef logical_path, 
     return static_cast<void*>(mod);
 }
 
-Result<void*> kmod_load_file(StringRef path, u32 flags) noexcept {
+Result<void*> drv_load_file(StringRef path, u32 flags) noexcept {
     auto data_res = fs_read_file(path);
     if (data_res.is_err()) {
         return data_res.error();
     }
-    return kmod_load_from_bytes(data_res.value().as_ref(), path, flags);
+    return drv_load_from_bytes(data_res.value().as_ref(), path, flags);
 }
 
-void* kmod_lookup_symbol(void* handle, StringRef name) noexcept {
+void* drv_lookup_symbol(void* handle, StringRef name) noexcept {
     if (!handle || name.empty()) return nullptr;
     const auto* mod = static_cast<const LoadedModule*>(handle);
     if (!mod->used) return nullptr;
@@ -670,10 +670,10 @@ void* kmod_lookup_symbol(void* handle, StringRef name) noexcept {
     return lookup_elf64_export_symbol(mod->img, mod->load_bias, name, map_vaddr);
 }
 
-Result<String> kmod_path_from_address(const void* addr, Allocator* alloc) {
+Result<String> drv_path_from_address(const void* addr, Allocator* alloc) {
     if (!addr) return Error{ErrorCode::NotFound, 0};
     const u64 va = as<u64>(reinterpret_cast<usize>(addr));
-    IrqSpinLockGuard guard(g_kmod_list_lock);
+    IrqSpinLockGuard guard(g_drv_list_lock);
     for (usize i = 0u; i < kMaxLoadedModules; ++i) {
         if (!g_modules[i].used) continue;
         const u64 lo = g_modules[i].layout.load_base_va;
@@ -685,20 +685,20 @@ Result<String> kmod_path_from_address(const void* addr, Allocator* alloc) {
     return Error{ErrorCode::NotFound, 0};
 }
 
-KmodVmLayout kmod_query_layout(const void* handle) noexcept {
-    if (!handle) return KmodVmLayout{};
+DrvVmLayout drv_query_layout(const void* handle) noexcept {
+    if (!handle) return DrvVmLayout{};
     const auto* mod = static_cast<const LoadedModule*>(handle);
-    if (!mod->used) return KmodVmLayout{};
+    if (!mod->used) return DrvVmLayout{};
     return mod->layout;
 }
 
-void kmod_unload(void* handle) noexcept {
+void drv_unload(void* handle) noexcept {
     if (!handle) return;
-    KmodLifecycleGuard lifecycle_lk{};
+    DrvLifecycleGuard lifecycle_lk{};
 
     LoadedModule* mod = nullptr;
     {
-        IrqSpinLockGuard guard(g_kmod_list_lock);
+        IrqSpinLockGuard guard(g_drv_list_lock);
         for (usize i = 0u; i < kMaxLoadedModules; ++i) {
             if (g_modules[i].used && static_cast<void*>(&g_modules[i]) == handle) {
                 mod = &g_modules[i];
@@ -716,14 +716,14 @@ void kmod_unload(void* handle) noexcept {
 
     // Invoke CMDECK_ABI exit hook before tearing down module state.
     if (mod->exit_fn) {
-        KmodEntryExitFn exit_fn = mod->exit_fn;
+        DrvEntryExitFn exit_fn = mod->exit_fn;
         mod->exit_fn = nullptr;
         exit_fn(g_kernel_api);
     }
 
     // Run __cxa_atexit destructors in reverse (LIFO) order first.
     for (usize i = mod->atexit_count; i > 0u; --i) {
-        const KmodAtexitEntry entry = mod->atexit_entries[i - 1u];
+        const DrvAtexitEntry entry = mod->atexit_entries[i - 1u];
         if (entry.fn) {
             entry.fn(entry.arg);
         }
@@ -736,7 +736,7 @@ void kmod_unload(void* handle) noexcept {
         const auto* fns = reinterpret_cast<const u64*>(as<usize>(mod->load_bias + mod->img.fini_array_vaddr));
         for (usize i = count; i > 0u; --i) {
             if (fns[i - 1u] != 0u) {
-                KmodInitFiniFn fn = nullptr;
+                DrvInitFiniFn fn = nullptr;
                 const u64 raw_fn = fns[i - 1u];
                 mem_copy(&fn, &raw_fn, sizeof(fn));
                 if (fn) fn();
@@ -744,16 +744,16 @@ void kmod_unload(void* handle) noexcept {
         }
     }
 
-    IrqSpinLockGuard guard(g_kmod_list_lock);
+    IrqSpinLockGuard guard(g_drv_list_lock);
     unmap_and_free_module(*mod);
 }
 
-usize kmod_list_modules(MutArrayRef<KmodModuleInfo> out) noexcept {
-    IrqSpinLockGuard guard(g_kmod_list_lock);
+usize drv_list_loaded(MutArrayRef<DrvModuleInfo> out) noexcept {
+    IrqSpinLockGuard guard(g_drv_list_lock);
     usize written = 0u;
     for (usize i = 0u; i < kMaxLoadedModules && written < out.size(); ++i) {
         if (!g_modules[i].used) continue;
-        KmodModuleInfo& info = out[written++];
+        DrvModuleInfo& info = out[written++];
         info.name = g_modules[i].mod_name.empty() ? FixedString<48>{} : g_modules[i].mod_name;
         info.path = g_modules[i].path;
         info.driver_class = g_modules[i].driver_class;
@@ -764,8 +764,8 @@ usize kmod_list_modules(MutArrayRef<KmodModuleInfo> out) noexcept {
     return written;
 }
 
-usize kmod_loaded_count() noexcept {
-    IrqSpinLockGuard guard(g_kmod_list_lock);
+usize drv_loaded_count() noexcept {
+    IrqSpinLockGuard guard(g_drv_list_lock);
     usize cnt = 0u;
     for (usize i = 0u; i < kMaxLoadedModules; ++i) {
         if (g_modules[i].used) ++cnt;

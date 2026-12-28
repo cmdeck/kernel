@@ -9,7 +9,7 @@
 #include "cmdeck/kernel/driver_registry.h"
 #include "cmdeck/kernel/exfat.h"
 #include "cmdeck/kernel/fat32.h"
-#include "cmdeck/kernel/kmod.h"
+#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/net_device.h"
 #include "cmdeck/kernel/partition.h"
 #include "keel/array.h"
@@ -69,11 +69,12 @@ bool fake_verify(const StaticArray<u8, 32>& pub, ByteRef msg, const StaticArray<
 keel::i32 main() {
     TestState st{};
 
-    // 1. Canonical file extensions (*.kmod, *.app, *.nk).
-    st.check(kExtKernelModule == ".kmod", "ext.kmod_literal");
+    // 1. Canonical file extensions (*.drv, *.app, *.nk).
+    st.check(kExtDriver == ".drv", "ext.drv_literal");
     st.check(kExtApp == ".app", "ext.app_literal");
     st.check(kExtScript == ".nk", "ext.nk_literal");
-    st.check(is_kmod_path("/data/modules/gpu_intel.KMOD"), "ext.kmod_icase");
+    st.check(is_drv_path("/data/drivers/gpu_intel.DRV"), "ext.drv_icase");
+    st.check(!is_drv_path("/data/drivers/old.kmod"), "ext.kmod_rejected");
     st.check(is_app_path("/data/apps/hello.app"), "ext.app_match");
     st.check(is_nk_script_path("/data/scripts/init.nk"), "ext.nk_match");
     st.check(!is_app_path("/data/apps/hello.kapp"), "ext.kapp_rejected");
@@ -124,22 +125,22 @@ keel::i32 main() {
     st.check(fs.is_ok(), "exfat.mount");
     cache.shutdown();
 
-    // 6. KMODSIG1 fail-closed verification.
+    // 6. DRVSIG01 fail-closed verification.
     Array<u8> fake_elf;
     fake_elf.resize(128u, 0u);
     fake_elf[0] = 0x7Fu; fake_elf[1] = 'E'; fake_elf[2] = 'L'; fake_elf[3] = 'F';
     StaticArray<u8, 32> key{};
     key.fill(0x55u);
-    auto signed_r = kmod_sign_image_with(fake_elf.as_ref(), 1u, &fake_sign, key);
-    st.check(signed_r.is_ok(), "kmod.sign");
-    kmod_clear_trusted_keys();
-    kmod_set_ed25519_verifier(nullptr);
-    st.check(kmod_verify_signed_image(signed_r.value().as_ref()).is_err(), "kmod.fail_closed_no_verifier");
-    kmod_set_ed25519_verifier(&fake_verify);
-    st.check(kmod_add_trusted_key(1u, key).is_ok(), "kmod.add_key");
-    st.check(kmod_verify_signed_image(signed_r.value().as_ref()).is_ok(), "kmod.verify_ok");
-    kmod_clear_trusted_keys();
-    kmod_set_ed25519_verifier(nullptr);
+    auto signed_r = drv_sign_image_with(fake_elf.as_ref(), 1u, &fake_sign, key);
+    st.check(signed_r.is_ok(), "drv.sign");
+    drv_clear_trusted_keys();
+    drv_set_ed25519_verifier(nullptr);
+    st.check(drv_verify_signed_image(signed_r.value().as_ref()).is_err(), "drv.fail_closed_no_verifier");
+    drv_set_ed25519_verifier(&fake_verify);
+    st.check(drv_add_trusted_key(1u, key).is_ok(), "drv.add_key");
+    st.check(drv_verify_signed_image(signed_r.value().as_ref()).is_ok(), "drv.verify_ok");
+    drv_clear_trusted_keys();
+    drv_set_ed25519_verifier(nullptr);
 
     keel::println("cmdeck test_kernel_host: passed={} failed={}", st.passed, st.failed);
     return (st.failed == 0u) ? 0 : 1;

@@ -6,7 +6,7 @@
 #include "cmdeck/kernel/edid.h"
 #include "cmdeck/kernel/framebuffer.h"
 #include "cmdeck/kernel/irq.h"
-#include "cmdeck/kernel/kmod.h"
+#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/mmu.h"
 #include "cmdeck/kernel/page_alloc.h"
 #include "cmdeck/kernel/process.h"
@@ -1485,8 +1485,8 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         cmdeck::qemu_exit(false);
     }
 
-    // 13. Initialize kernel module loader (.kmod) and isolated user process subsystem (.kapp).
-    cmdeck::kmod_init(cmdeck::g_boot_pages);
+    // 13. Initialize driver loader (.drv) and isolated user process subsystem (.app).
+    cmdeck::drv_loader_init(cmdeck::g_boot_pages);
     cmdeck::process_subsystem_init(cmdeck::g_boot_pages);
 
     keel::println("[KEEL-BARE] ExitBootServices ok: board={} map_entries={} ram_mib={} pool_pages={} spans={} gop={}",

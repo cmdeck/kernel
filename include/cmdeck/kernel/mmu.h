@@ -13,7 +13,7 @@ namespace cmdeck {
 
 // Higher-Half Hybrid OS virtual address space layout (48-bit canonical addresses).
 inline constexpr u64 kUserRegionBase = 0x0000008000000000ULL; // L0[1] / PML4[1] (512 GiB)
-inline constexpr u64 kUserPieBase    = 0x0000010000000000ULL; // 1 TiB: .kapp PIE load base
+inline constexpr u64 kUserPieBase    = 0x0000010000000000ULL; // 1 TiB: .app PIE load base
 inline constexpr u64 kUserAnonBase   = 0x0000100000000000ULL; // 16 TiB: user SysVmAlloc arena
 inline constexpr u64 kUserShmBase    = 0x0000400000000000ULL; // 64 TiB: user ShmRegion mappings
 inline constexpr u64 kUserStackTop   = 0x00007FFFF0000000ULL; // User stack top (with guard pages)
@@ -86,7 +86,7 @@ struct FaultProbeResult {
 };
 
 // Allocates/releases virtual slices from the KernelVM window [kKernelVmBase, kKernelVmLimit).
-// Shared portable helper used by both arch MMU backends, kmod loader, and host unit tests.
+// Shared portable helper used by both arch MMU backends, driver loader, and host unit tests.
 [[nodiscard]] u64 vm_reserve_range(usize page_count) noexcept;
 void vm_release_range(u64 va_base, usize page_count) noexcept;
 

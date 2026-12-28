@@ -40,7 +40,7 @@ set(CMDECK_KERNEL_PORTABLE_SOURCES
     src/boards/board_qemu_virt_riscv64.cpp
     src/boards/board_qemu_virt_loongarch64.cpp
     src/elf/elf_format.cpp
-    src/elf/kmod_loader.cpp
+    src/elf/driver_loader.cpp
     src/fs/block_cache.cpp
     src/fs/exfat.cpp
     src/fs/fat32.cpp

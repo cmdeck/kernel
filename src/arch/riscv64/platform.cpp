@@ -5,7 +5,7 @@
 #include "cmdeck/kernel/fdt.h"
 #include "cmdeck/kernel/framebuffer.h"
 #include "cmdeck/kernel/irq.h"
-#include "cmdeck/kernel/kmod.h"
+#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/mmu.h"
 #include "cmdeck/kernel/page_alloc.h"
 #include "cmdeck/kernel/process.h"
@@ -573,8 +573,8 @@ extern "C" void bare_riscv64_entry(keel::u64 hart_id, keel::u64 dtb_phys) noexce
         cmdeck::qemu_exit(false);
     }
 
-    // 9. Initialize kernel module loader (.kmod) and isolated U-mode process subsystem (.kapp).
-    cmdeck::kmod_init(cmdeck::g_boot_pages);
+    // 9. Initialize driver loader (.drv) and isolated U-mode process subsystem (.app).
+    cmdeck::drv_loader_init(cmdeck::g_boot_pages);
     cmdeck::process_subsystem_init(cmdeck::g_boot_pages);
 
     // 10. Optional QEMU fw_cfg + ramfb framebuffer bring-up.
