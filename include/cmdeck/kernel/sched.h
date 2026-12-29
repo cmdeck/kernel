@@ -2,6 +2,7 @@
 #include "cmdeck/abi/prelude.h"
 
 #include "keel/arena.h"
+#include "keel/array.h"
 #include "keel/atomic.h"
 #include "cmdeck/kernel/page_alloc.h"
 #include "keel/core.h"
@@ -70,6 +71,7 @@ using ThreadStartFn = void (*)(void* arg) noexcept;
 [[nodiscard]] bool sched_is_active() noexcept;
 [[nodiscard]] SchedStats sched_stats() noexcept;
 [[nodiscard]] usize sched_list_threads(MutArrayRef<SchedThreadInfo> out) noexcept;
+void sched_list_threads(Array<SchedThreadInfo>& out);
 
 // Idle entry loop executed by APs after local GICC/LAPIC and timer startup.
 [[noreturn]] void sched_ap_idle_loop() noexcept;

@@ -112,6 +112,10 @@ struct UserProcess {
     u64 last_fault_pc = 0u;
     u64 last_fault_addr = 0u;
 
+    UserProcess* reg_prev = nullptr;
+    UserProcess* reg_next = nullptr;
+    bool in_reg = false;
+
     UserProcess() noexcept
         : stdin_buf(system_allocator()),
           stdout_buf(system_allocator()),
@@ -124,27 +128,45 @@ constinit PageBitmapAllocator* g_proc_pages = nullptr;
 constinit Atomic<u64> g_next_pid{100u};
 constinit Atomic<usize> g_active_procs{0u};
 constinit IrqSpinLock g_proc_reg_lock{};
-constinit StaticArray<UserProcess*, 64> g_proc_reg{};
+constinit UserProcess* g_proc_reg_head = nullptr;
+constinit UserProcess* g_proc_reg_tail = nullptr;
+constinit usize g_proc_reg_count = 0u;
 
 void register_process(UserProcess* p) noexcept {
     if (!p) return;
     IrqSpinLockGuard lk(g_proc_reg_lock);
-    for (usize i = 0u; i < g_proc_reg.size(); ++i) {
-        if (g_proc_reg[i] == nullptr) {
-            g_proc_reg[i] = p;
-            return;
-        }
+    if (p->in_reg) return;
+    p->reg_prev = g_proc_reg_tail;
+    p->reg_next = nullptr;
+    if (g_proc_reg_tail != nullptr) {
+        g_proc_reg_tail->reg_next = p;
+    } else {
+        g_proc_reg_head = p;
     }
+    g_proc_reg_tail = p;
+    p->in_reg = true;
+    ++g_proc_reg_count;
 }
 
 void unregister_process(UserProcess* p) noexcept {
     if (!p) return;
     IrqSpinLockGuard lk(g_proc_reg_lock);
-    for (usize i = 0u; i < g_proc_reg.size(); ++i) {
-        if (g_proc_reg[i] == p) {
-            g_proc_reg[i] = nullptr;
-            return;
-        }
+    if (!p->in_reg) return;
+    if (p->reg_prev != nullptr) {
+        p->reg_prev->reg_next = p->reg_next;
+    } else {
+        g_proc_reg_head = p->reg_next;
+    }
+    if (p->reg_next != nullptr) {
+        p->reg_next->reg_prev = p->reg_prev;
+    } else {
+        g_proc_reg_tail = p->reg_prev;
+    }
+    p->reg_prev = nullptr;
+    p->reg_next = nullptr;
+    p->in_reg = false;
+    if (g_proc_reg_count > 0u) {
+        --g_proc_reg_count;
     }
 }
 
@@ -1077,9 +1099,8 @@ Error process_kill_handle(void* proc_handle) noexcept {
 Error process_kill_pid(u64 pid) noexcept {
     if (pid == 0u) return Error{ErrorCode::InvalidArgument, 0};
     IrqSpinLockGuard lk(g_proc_reg_lock);
-    for (usize i = 0u; i < g_proc_reg.size(); ++i) {
-        UserProcess* p = g_proc_reg[i];
-        if (!p || p->refs.load(MemoryOrder::Acquire) == 0u) continue;
+    for (UserProcess* p = g_proc_reg_head; p != nullptr; p = p->reg_next) {
+        if (p->refs.load(MemoryOrder::Acquire) == 0u) continue;
         if (p->pid == pid) {
             p->kill_requested.store(true, MemoryOrder::Release);
             return Error::ok();
@@ -1088,13 +1109,17 @@ Error process_kill_pid(u64 pid) noexcept {
     return Error{ErrorCode::NotFound, 0};
 }
 
+usize process_registered_count() noexcept {
+    IrqSpinLockGuard lk(g_proc_reg_lock);
+    return g_proc_reg_count;
+}
+
 usize process_list_all(MutArrayRef<UserProcessInfo> out) noexcept {
     if (out.empty()) return 0u;
     usize count = 0u;
     IrqSpinLockGuard lk(g_proc_reg_lock);
-    for (usize i = 0u; i < g_proc_reg.size() && count < out.size(); ++i) {
-        UserProcess* p = g_proc_reg[i];
-        if (!p || p->refs.load(MemoryOrder::Acquire) == 0u) continue;
+    for (UserProcess* p = g_proc_reg_head; p != nullptr && count < out.size(); p = p->reg_next) {
+        if (p->refs.load(MemoryOrder::Acquire) == 0u) continue;
         UserProcessInfo& dst = out[count++];
         dst.pid = p->pid;
         dst.exited = p->exited.load(MemoryOrder::Acquire);
@@ -1122,6 +1147,25 @@ usize process_list_all(MutArrayRef<UserProcessInfo> out) noexcept {
         dst.stderr_bytes = p->stderr_buf.size();
     }
     return count;
+}
+
+void process_list_all(Array<UserProcessInfo>& out) {
+    out.clear();
+    usize extra = 8u;
+    for (;;) {
+        const usize reg = process_registered_count();
+        if (reg == 0u) {
+            out.clear();
+            return;
+        }
+        out.resize(reg + extra);
+        const usize got = process_list_all(out.as_mut_ref());
+        if (got < out.size()) {
+            out.resize(got);
+            return;
+        }
+        extra *= 2u;
+    }
 }
 
 Result<UserProcessOutput> process_collect_output(void* proc_handle, Allocator* alloc) {

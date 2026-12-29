@@ -871,6 +871,22 @@ usize sched_list_threads(MutArrayRef<SchedThreadInfo> out) noexcept {
     return count;
 }
 
+void sched_list_threads(Array<SchedThreadInfo>& out) {
+    out.clear();
+    if (!g_sched_active.load(MemoryOrder::Acquire)) return;
+    usize extra = 16u;
+    for (;;) {
+        const usize est = as<usize>(g_active_threads.load(MemoryOrder::Acquire));
+        out.resize(est + extra);
+        const usize got = sched_list_threads(out.as_mut_ref());
+        if (got < out.size()) {
+            out.resize(got);
+            return;
+        }
+        extra *= 2u;
+    }
+}
+
 [[noreturn]] void sched_ap_idle_loop() noexcept {
     while (!g_sched_active.load(MemoryOrder::Acquire)) {
         local_irq_disable();
