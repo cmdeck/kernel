@@ -7,7 +7,7 @@ namespace cmdeck {
 
 inline constexpr StringRef kExtDriver = ".drv";
 inline constexpr StringRef kExtApp    = ".app";
-inline constexpr StringRef kExtScript = ".nk";
+inline constexpr StringRef kExtScript = ".m";
 
 [[nodiscard]] constexpr char ascii_lower_ext(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? as<char>(c + ('a' - 'A')) : c;
@@ -34,7 +34,7 @@ inline constexpr StringRef kExtScript = ".nk";
     return has_extension_icase(path, kExtApp);
 }
 
-[[nodiscard]] constexpr bool is_nk_script_path(StringRef path) noexcept {
+[[nodiscard]] constexpr bool is_m_script_path(StringRef path) noexcept {
     return has_extension_icase(path, kExtScript);
 }
 

@@ -113,6 +113,7 @@ public:
     [[nodiscard]] Error unmount(StringRef mount_point) noexcept;
     void clear_mounts() noexcept;
     [[nodiscard]] Error sync_all() noexcept;
+    void list_mounts(Array<keel::MountInfo>& out, Allocator* alloc = nullptr) noexcept;
 
     [[nodiscard]] Result<String> current_dir(Allocator* alloc = nullptr) const;
     [[nodiscard]] Error set_current_dir(StringRef path) noexcept;

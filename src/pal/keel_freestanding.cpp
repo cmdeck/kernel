@@ -1,6 +1,7 @@
 #include "keel/arena.h"
 #include "cmdeck/kernel/arch.h"
 #include "cmdeck/kernel/cpu.h"
+#include "cmdeck/kernel/laptop_power.h"
 #include "cmdeck/kernel/mmu.h"
 #include "cmdeck/kernel/page_alloc.h"
 #include "cmdeck/kernel/random.h"
@@ -1120,6 +1121,26 @@ const CpuFeatures& sys_cpu_features() noexcept {
 
 Optional<FixedString<32>> sys_ui_locale_bcp47() noexcept {
     return kNullOpt;
+}
+
+u64 sys_uptime_ms() noexcept {
+    return monotonic_ns() / 1000000ULL;
+}
+
+Result<String> sys_hostname(Allocator* alloc) {
+    return String::from("cmdeck", alloc ? alloc : default_allocator());
+}
+
+PowerInfo sys_power_info() noexcept {
+    const cmdeck::LaptopTelemetrySnapshot tel = cmdeck::sample_laptop_telemetry();
+    PowerInfo out{};
+    out.ac_online = tel.ac_online;
+    out.has_battery = tel.battery_present;
+    out.battery_percent = tel.battery_percent;
+    if (tel.cpu_temp_c >= 0) {
+        out.cpu_temp_c = tel.cpu_temp_c;
+    }
+    return out;
 }
 
 } // namespace keel

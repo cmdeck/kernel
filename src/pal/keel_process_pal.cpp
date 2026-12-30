@@ -180,6 +180,31 @@ void ProcessLock::release() noexcept {
     m_handle = 0u;
 }
 
+Result<Array<ProcessEntry>> process_list(Allocator* alloc) {
+    Allocator* a = alloc ? alloc : default_allocator();
+    Array<cmdeck::UserProcessInfo> kprocs(a);
+    cmdeck::process_list_all(kprocs);
+    Array<ProcessEntry> out(a);
+    out.reserve(kprocs.size());
+    for (usize i = 0u; i < kprocs.size(); ++i) {
+        const auto& kp = kprocs[i];
+        if (kp.exited) continue;
+        out.push_back(ProcessEntry{
+            kp.pid,
+            1ULL,
+            String::from(kp.name.as_ref(), a),
+            as<u64>(kp.mapped_pages) * 4096ULL,
+            1u,
+        });
+    }
+    return out;
+}
+
+Error process_kill(u64 pid, bool /*force*/) noexcept {
+    if (pid == 0u) return Error{ErrorCode::InvalidArgument, 0};
+    return cmdeck::process_kill_pid(pid);
+}
+
 } // namespace keel
 
 #endif // KEEL_FREESTANDING

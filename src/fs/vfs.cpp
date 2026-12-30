@@ -114,6 +114,36 @@ bool Vfs::has_open_handles_on_mount_locked(u32 mount_idx) const noexcept {
     return false;
 }
 
+void Vfs::list_mounts(Array<keel::MountInfo>& out, Allocator* alloc) noexcept {
+    Allocator* a = alloc ? alloc : default_allocator();
+    out.clear();
+    for (u32 i = 0u; i < as<u32>(kMaxMounts); ++i) {
+        FixedString<64> pt{};
+        Filesystem* fs = nullptr;
+        {
+            LockGuard<Mutex> lk(m_mu);
+            if (!m_mounts[i].active || m_mounts[i].unmounting) continue;
+            pt = m_mounts[i].point;
+            fs = pin_mount_locked(i);
+        }
+        if (!fs) continue;
+        const StringRef fs_type = fs->fs_name();
+        const auto sp = fs->disk_space();
+        unpin_mount(i);
+
+        keel::MountInfo m{};
+        m.device = String::from(fs_type, a);
+        m.mount_point = String::from(pt.as_ref(), a);
+        m.fs_type = String::from(fs_type, a);
+        if (sp.is_ok()) {
+            m.total_bytes = sp.value().total_bytes;
+            m.free_bytes = sp.value().free_bytes;
+            m.available_bytes = sp.value().available_bytes;
+        }
+        out.push_back(keel::move(m));
+    }
+}
+
 Filesystem* Vfs::pin_mount_locked(u32 mount_idx) noexcept {
     if (mount_idx >= kMaxMounts) return nullptr;
     MountSlot& ms = m_mounts[mount_idx];

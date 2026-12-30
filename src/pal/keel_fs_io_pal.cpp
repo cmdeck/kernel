@@ -993,4 +993,40 @@ Error fs_move(StringRef from, StringRef to) {
     return src_is_dir ? fs_remove_all(src.as_ref()) : fs_remove(src.as_ref());
 }
 
+Result<u64> fs_dir_size(StringRef path) noexcept {
+    if (path.empty()) return Error{ErrorCode::InvalidArgument, 0};
+    KEEL_TRY_ASSIGN(FileStat root_st, fs_stat(path));
+    if (!root_st.is_dir) return root_st.size;
+    u64 total = 0u;
+    const Error err = fs_walk_dir(path, [&](const DirEntry& ent) -> bool {
+        if (ent.is_file) {
+            if (auto st = fs_stat(ent.full_path); st.is_ok()) {
+                total += st.value().size;
+            }
+        }
+        return true;
+    });
+    if (err.is_err()) return err;
+    return total;
+}
+
+Result<Array<MountInfo>> fs_list_mounts(Allocator* alloc) {
+    Allocator* a = alloc ? alloc : default_allocator();
+    Array<MountInfo> out(a);
+    cmdeck::kernel_vfs().list_mounts(out, a);
+    if (out.empty()) {
+        if (auto ds = fs_disk_space("/"); ds.is_ok()) {
+            MountInfo m{};
+            m.device = String::from("vfs", a);
+            m.mount_point = String::from("/", a);
+            m.fs_type = String::from("vfs", a);
+            m.total_bytes = ds.value().total_bytes;
+            m.free_bytes = ds.value().free_bytes;
+            m.available_bytes = ds.value().available_bytes;
+            out.push_back(keel::move(m));
+        }
+    }
+    return out;
+}
+
 } // namespace keel

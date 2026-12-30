@@ -1,6 +1,6 @@
 ﻿# cmdeck/kernel
 
-Ring-0 freestanding C++20 microkernel for the **cmdeck** minimal bare-metal OS (`*.drv`, `*.app`, `*.nk`), supporting `x86_64` (UEFI), `aarch64`, `riscv64`, and `loongarch64`.
+Ring-0 freestanding C++20 microkernel for the **cmdeck** minimal bare-metal OS (`*.drv`, `*.app`, `*.m`), supporting `x86_64` (UEFI), `aarch64`, `riscv64`, and `loongarch64`.
 
 ## SAST Tools
 

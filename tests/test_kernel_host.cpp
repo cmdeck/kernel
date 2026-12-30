@@ -69,14 +69,14 @@ bool fake_verify(const StaticArray<u8, 32>& pub, ByteRef msg, const StaticArray<
 keel::i32 main() {
     TestState st{};
 
-    // 1. Canonical file extensions (*.drv, *.app, *.nk).
+    // 1. Canonical file extensions (*.drv, *.app, *.m).
     st.check(kExtDriver == ".drv", "ext.drv_literal");
     st.check(kExtApp == ".app", "ext.app_literal");
-    st.check(kExtScript == ".nk", "ext.nk_literal");
+    st.check(kExtScript == ".m", "ext.m_literal");
     st.check(is_drv_path("/data/drivers/gpu_intel.DRV"), "ext.drv_icase");
     st.check(!is_drv_path("/data/drivers/old.kmod"), "ext.kmod_rejected");
     st.check(is_app_path("/data/apps/hello.app"), "ext.app_match");
-    st.check(is_nk_script_path("/data/scripts/init.nk"), "ext.nk_match");
+    st.check(is_m_script_path("/data/scripts/init.m"), "ext.m_match");
     st.check(!is_app_path("/data/apps/hello.kapp"), "ext.kapp_rejected");
 
     // 2. ABI & IPC POD invariants.

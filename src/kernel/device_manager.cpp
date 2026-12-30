@@ -616,7 +616,7 @@ bool DeviceManager::mount_registered_disks(bool format_blank_data_disk) noexcept
                     keel::discard(fs_create_dirs("/data/apps"));
                     keel::discard(fs_create_dirs("/data/scripts"));
                     keel::discard(fs_create_dirs("/data/etc"));
-                    keel::discard(fs_write_text("/data/scripts/welcome.nk", "# cmdeck welcome script\n"));
+                    keel::discard(fs_write_text("/data/scripts/welcome.m", "% cmdeck welcome script\n"));
                     keel::discard(kernel_vfs().sync_all());
                 }
                 return true;
