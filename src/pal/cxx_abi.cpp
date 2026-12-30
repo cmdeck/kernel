@@ -157,11 +157,11 @@ __attribute__((section(".tls"), used, aligned(1))) uint8_t g_keel_tls_start = 0u
 __attribute__((section(".tls$ZZZ"), used, aligned(1))) uint8_t g_keel_tls_end = 0u;
 __attribute__((section(".CRT$XDA"), used)) void (*g_keel_xda[1])() = {nullptr};
 __attribute__((section(".CRT$XDZ"), used)) void (*g_keel_xdz[1])() = {nullptr};
-thread_local uint8_t __tls_guard = 0u;
+thread_local uint8_t g_keel_dyn_tls_guard = 0u;
 
 void __dyn_tls_on_demand_init() noexcept {
-    if (__tls_guard != 0u) return;
-    __tls_guard = 1u;
+    if (g_keel_dyn_tls_guard != 0u) return;
+    g_keel_dyn_tls_guard = 1u;
     for (void (**fn)() = g_keel_xda + 1; fn < g_keel_xdz; ++fn) {
         if (*fn) (*fn)();
     }

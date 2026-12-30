@@ -346,7 +346,9 @@ Result<Thread> Thread::spawn(Function<void()> fn, StringRef name, Allocator* all
         a,
     };
 
-    const auto spawn_res = cmdeck::sched_spawn_thread(&detail::thread_impl::bare_thread_entry, state, name);
+    // Allocate 256 pages (1 MiB + MMU guard page) so worker threads running deep recursive
+    // evaluators (e.g. NumKit M AST & linear algebra) never hit small-stack overflow.
+    const auto spawn_res = cmdeck::sched_spawn_thread(&detail::thread_impl::bare_thread_entry, state, name, 256u);
     if (spawn_res.is_err()) {
         state->~LaunchState();
         a->free_bytes(state, sizeof(detail::thread_impl::LaunchState), alignof(detail::thread_impl::LaunchState));

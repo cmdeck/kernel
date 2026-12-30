@@ -26,15 +26,16 @@ if(KEEL_AR)
 endif()
 set(CMAKE_LINKER "${KEEL_LLD_LINK}")
 
-# Use x86_64-unknown-windows (PE/COFF + ms_abi + .CRT$XCU) to avoid Clang 19's
-# x86_64-unknown-uefi explicit-target data layout mismatch bug.
-set(CMAKE_C_COMPILER_TARGET x86_64-unknown-windows)
-set(CMAKE_CXX_COMPILER_TARGET x86_64-unknown-windows)
+# Use x86_64-unknown-windows-gnu (PE/COFF + ms_abi + Itanium C++ ABI) to avoid Clang 19's
+# x86_64-unknown-uefi explicit-target data layout mismatch bug while supporting standard
+# Itanium RTTI & zero-cost .pdata/.xdata C++ exception unwinding.
+set(CMAKE_C_COMPILER_TARGET x86_64-unknown-windows-gnu)
+set(CMAKE_CXX_COMPILER_TARGET x86_64-unknown-windows-gnu)
 set(CMAKE_DEPFILE_FLAGS_C "-MD -MT <OBJECT> -MF <DEP_FILE>")
 set(CMAKE_DEPFILE_FLAGS_CXX "-MD -MT <OBJECT> -MF <DEP_FILE>")
 
 set(_KEEL_UEFI_COMMON_FLAGS
-    "--target=x86_64-unknown-windows -ffreestanding -fno-stack-protector -mno-stack-arg-probe -mno-red-zone -msse4.2 -fno-math-errno -fshort-wchar"
+    "--target=x86_64-unknown-windows-gnu -ffreestanding -funwind-tables -fno-stack-protector -mno-stack-arg-probe -mno-red-zone -msse4.2 -fno-math-errno -fshort-wchar"
 )
 set(CMAKE_C_FLAGS_INIT "${_KEEL_UEFI_COMMON_FLAGS} -nostdlib")
 set(CMAKE_CXX_FLAGS_INIT "${_KEEL_UEFI_COMMON_FLAGS} -fno-exceptions -fno-rtti -nostdlib -nostdinc++")
@@ -46,7 +47,18 @@ set(CMAKE_C_FLAGS_RELWITHDEBINFO_INIT "-O2 -g -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELWITHDEBINFO_INIT "-O2 -g -DNDEBUG")
 set(CMAKE_C_FLAGS_MINSIZEREL_INIT "-Os -DNDEBUG")
 set(CMAKE_CXX_FLAGS_MINSIZEREL_INIT "-Os -DNDEBUG")
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-nostdlib -fuse-ld=lld-link -Wl,/subsystem:efi_application -Wl,/entry:efi_main -Wl,/nodefaultlib")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "/lldmingw /subsystem:efi_application /entry:efi_main /nodefaultlib")
+set(CMAKE_C_LINK_EXECUTABLE "<CMAKE_LINKER> /nologo /lldmingw <OBJECTS> /out:<TARGET> <LINK_FLAGS> <LINK_LIBRARIES>")
+set(CMAKE_CXX_LINK_EXECUTABLE "<CMAKE_LINKER> /nologo /lldmingw <OBJECTS> /out:<TARGET> <LINK_FLAGS> <LINK_LIBRARIES>")
+if(DEFINED CACHE{CMAKE_EXE_LINKER_FLAGS})
+    set(CMAKE_EXE_LINKER_FLAGS "/lldmingw /subsystem:efi_application /entry:efi_main /nodefaultlib" CACHE STRING "" FORCE)
+endif()
+if(DEFINED CACHE{CMAKE_CXX_FLAGS} AND NOT "${CMAKE_CXX_FLAGS}" MATCHES "-funwind-tables")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -funwind-tables" CACHE STRING "" FORCE)
+endif()
+if(DEFINED CACHE{CMAKE_C_FLAGS} AND NOT "${CMAKE_C_FLAGS}" MATCHES "-funwind-tables")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -funwind-tables" CACHE STRING "" FORCE)
+endif()
 
 if(DEFINED CACHE{CMAKE_C_FLAGS_RELEASE} AND "${CMAKE_C_FLAGS_RELEASE}" STREQUAL "")
     set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG" CACHE STRING "Flags used by the C compiler during RELEASE builds." FORCE)

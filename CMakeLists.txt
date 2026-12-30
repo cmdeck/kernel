@@ -88,6 +88,75 @@ if(NOT CMDECK_KERNEL_FREESTANDING)
         target_link_libraries(test_kernel_host PRIVATE cmdeck::kernel)
         add_test(NAME test_kernel_host COMMAND test_kernel_host)
 
+        if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+            set(_CMDECK_EH_LLVM_HINTS
+                "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
+                "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"
+                "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
+                "C:/Program Files/LLVM/bin"
+            )
+            find_program(CMDECK_TEST_CLANGXX NAMES clang++ clang++.exe HINTS ${_CMDECK_EH_LLVM_HINTS})
+            find_program(CMDECK_TEST_LLD_LINK NAMES lld-link lld-link.exe HINTS ${_CMDECK_EH_LLVM_HINTS})
+            if(CMDECK_TEST_CLANGXX AND CMDECK_TEST_LLD_LINK)
+                set(_EH_TEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/freestanding_eh_test")
+                set(_EH_KEEL_INC "${CMAKE_CURRENT_SOURCE_DIR}/../../keelcpp/keel/include")
+                set(_EH_OBJ_RUNTIME "${_EH_TEST_DIR}/cxx_eh_rtti.obj")
+                set(_EH_OBJ_HELPER  "${_EH_TEST_DIR}/test_freestanding_eh_comdat_helper.obj")
+                set(_EH_OBJ_MAIN    "${_EH_TEST_DIR}/test_freestanding_eh_rtti.obj")
+                set(_EH_EXE         "${_EH_TEST_DIR}/test_freestanding_eh_rtti.exe")
+                set(_EH_COMMON_FLAGS
+                    --target=x86_64-unknown-windows-gnu
+                    -std=gnu++20
+                    -ffreestanding
+                    -funwind-tables
+                    -fno-stack-protector
+                    -mno-stack-arg-probe
+                    -mno-red-zone
+                    -msse4.2
+                    -fno-math-errno
+                    -fshort-wchar
+                    -fexceptions
+                    -frtti
+                    -nostdlib
+                    -nostdinc++
+                    -DKEEL_FREESTANDING=1
+                    -isystem "${CMAKE_CURRENT_SOURCE_DIR}/src/freestanding_cxx"
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+                    "-I${_EH_KEEL_INC}"
+                    "-I${CMAKE_CURRENT_SOURCE_DIR}/tests/freestanding_eh"
+                )
+                add_custom_command(
+                    OUTPUT "${_EH_EXE}"
+                    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_EH_TEST_DIR}"
+                    COMMAND "${CMDECK_TEST_CLANGXX}" ${_EH_COMMON_FLAGS} -O3 -DNDEBUG
+                        -c "${CMAKE_CURRENT_SOURCE_DIR}/src/pal/cxx_eh_rtti.cpp"
+                        -o "${_EH_OBJ_RUNTIME}"
+                    COMMAND "${CMDECK_TEST_CLANGXX}" ${_EH_COMMON_FLAGS} -Os -DNDEBUG
+                        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/freestanding_eh/test_freestanding_eh_comdat_helper.cpp"
+                        -o "${_EH_OBJ_HELPER}"
+                    COMMAND "${CMDECK_TEST_CLANGXX}" ${_EH_COMMON_FLAGS} -Os -DNDEBUG
+                        -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/freestanding_eh/test_freestanding_eh_rtti.cpp"
+                        -o "${_EH_OBJ_MAIN}"
+                    COMMAND "${CMDECK_TEST_LLD_LINK}" /nologo /lldmingw /subsystem:console
+                        /entry:mainCRTStartup /nodefaultlib
+                        "/out:${_EH_EXE}"
+                        "${_EH_OBJ_HELPER}"
+                        "${_EH_OBJ_MAIN}"
+                        "${_EH_OBJ_RUNTIME}"
+                    DEPENDS
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/pal/cxx_eh_rtti.cpp"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/freestanding_cxx/typeinfo"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/freestanding_eh/comdat_throw_helper.hpp"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/freestanding_eh/test_freestanding_eh_comdat_helper.cpp"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/freestanding_eh/test_freestanding_eh_rtti.cpp"
+                    COMMENT "Building freestanding x86_64 PE32+ Itanium EH & RTTI test"
+                    VERBATIM
+                )
+                add_custom_target(build_test_freestanding_eh_rtti ALL DEPENDS "${_EH_EXE}")
+                add_test(NAME test_freestanding_eh_rtti COMMAND "${_EH_EXE}")
+            endif()
+        endif()
+
         if(COMMAND keel_enforce_guidelines)
             keel_enforce_guidelines(cmdeck_kernel
                 SCOPE ALL
@@ -173,6 +242,7 @@ else()
     add_library(cmdeck_kernel_runtime STATIC
         ${_KEEL_CORE_SOURCES}
         src/pal/cxx_abi.cpp
+        src/pal/cxx_eh_rtti.cpp
         src/pal/freestanding_math.cpp
         src/pal/keel_dynlib_pal.cpp
         src/pal/keel_freestanding.cpp
@@ -184,6 +254,10 @@ else()
         src/pal/cxx_abi.cpp
         src/pal/freestanding_math.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-builtin;-Wall;-Wextra;-Wpedantic"
+    )
+    set_source_files_properties(
+        src/pal/cxx_eh_rtti.cpp
+        PROPERTIES COMPILE_OPTIONS "-fexceptions;-funwind-tables;-frtti;-Wall;-Wextra;-Wpedantic"
     )
     target_compile_features(cmdeck_kernel_runtime PUBLIC cxx_std_20)
     target_include_directories(cmdeck_kernel_runtime PUBLIC
@@ -331,6 +405,9 @@ else()
         target_compile_definitions(cmdeck_kernel_ecosystem PUBLIC CMDECK_HAS_KEEL_NET=1)
         if(KEEL_CRYPTO_ROOT_DIR AND KEEL_BIGNUM_ROOT_DIR)
             target_compile_definitions(cmdeck_kernel_ecosystem PUBLIC CMDECK_HAS_KEEL_CRYPTO=1)
+            if(NOT TARGET keel::crypto)
+                add_library(keel::crypto ALIAS cmdeck_kernel_ecosystem)
+            endif()
         endif()
         if(KEEL_FTP_ROOT_DIR AND EXISTS "${KEEL_FTP_ROOT_DIR}/src/protocol.cpp")
             target_compile_definitions(cmdeck_kernel_ecosystem PUBLIC CMDECK_HAS_KEEL_FTP=1)
@@ -338,5 +415,18 @@ else()
         if(KEEL_HTTP_ROOT_DIR AND EXISTS "${KEEL_HTTP_ROOT_DIR}/src/http.cpp")
             target_compile_definitions(cmdeck_kernel_ecosystem PRIVATE KEEL_HTTP_USE_KEEL_NET=1 PUBLIC CMDECK_HAS_KEEL_HTTP=1)
         endif()
+    endif()
+    if(KEEL_HWINFO_ROOT_DIR AND EXISTS "${KEEL_HWINFO_ROOT_DIR}/src/hwinfo_common.cpp" AND NOT TARGET keel::hwinfo)
+        add_library(cmdeck_kernel_hwinfo STATIC
+            "${KEEL_HWINFO_ROOT_DIR}/src/hwinfo_common.cpp"
+            src/pal/keel_hwinfo_pal.cpp
+        )
+        add_library(keel::hwinfo ALIAS cmdeck_kernel_hwinfo)
+        target_compile_features(cmdeck_kernel_hwinfo PUBLIC cxx_std_20)
+        target_include_directories(cmdeck_kernel_hwinfo
+            PUBLIC "$<BUILD_INTERFACE:${KEEL_HWINFO_ROOT_DIR}/include>"
+            PRIVATE "${KEEL_HWINFO_ROOT_DIR}/src"
+        )
+        target_link_libraries(cmdeck_kernel_hwinfo PUBLIC cmdeck_kernel)
     endif()
 endif()

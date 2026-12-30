@@ -201,11 +201,24 @@ void system_reboot() noexcept {
             cpu_relax();
         }
     }
+    lp_outb(0xCF9u, 0x02u);
+    for (u32 i = 0u; i < 50000u; ++i) {
+        cpu_relax();
+    }
     lp_outb(0xCF9u, 0x06u);
-    for (u32 i = 0u; i < 100000u; ++i) {
+    for (u32 i = 0u; i < 200000u; ++i) {
         cpu_relax();
     }
     lp_outb(0x64u, 0xFEu); // Legacy i8042 CPU reset line
+    for (u32 i = 0u; i < 200000u; ++i) {
+        cpu_relax();
+    }
+    // Last-resort guaranteed x86_64 CPU reset: load zero-limit IDT and trigger #BP -> #DF -> Triple Fault.
+    struct [[gnu::packed]] NullIdtr {
+        u16 limit;
+        u64 base;
+    } const null_idtr{0u, 0u};
+    asm volatile("cli\nlidt %0\nint3" : : "m"(null_idtr) : "memory");
     halt_forever();
 }
 

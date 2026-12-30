@@ -1,4 +1,5 @@
 #include "keel/arena.h"
+#include "keel/allocators.h"
 #include "cmdeck/kernel/arch.h"
 #include "cmdeck/kernel/cpu.h"
 #include "cmdeck/kernel/laptop_power.h"
@@ -9,10 +10,12 @@
 #include "cmdeck/kernel/spinlock.h"
 #include "keel/bits.h"
 #include "keel/core.h"
+#include "keel/env.h"
 #include "keel/io.h"
 #include "keel/memory.h"
 #include "keel/memory_diag.h"
 #include "keel/os_random.h"
+#include "keel/sync.h"
 #include "keel/sysinfo.h"
 
 namespace cmdeck {
@@ -504,6 +507,25 @@ usize freestanding_heap_free_bytes() noexcept {
     return 0u;
 }
 
+u64 freestanding_total_ram_bytes() noexcept {
+    IrqSpinLockGuard guard(g_heap_lock);
+    if (g_bound_phys_pages) {
+        return as<u64>(g_bound_phys_pages->total_pages()) * as<u64>(kPageSize);
+    }
+    return as<u64>(g_heap_total_capacity_bytes);
+}
+
+u64 freestanding_free_ram_bytes() noexcept {
+    IrqSpinLockGuard guard(g_heap_lock);
+    if (g_bound_phys_pages) {
+        return as<u64>(g_bound_phys_pages->free_pages()) * as<u64>(kPageSize);
+    }
+    if (g_heap_total_capacity_bytes >= g_heap_live_bytes) {
+        return as<u64>(g_heap_total_capacity_bytes - g_heap_live_bytes);
+    }
+    return 0u;
+}
+
 } // namespace cmdeck
 
 namespace keel {
@@ -523,6 +545,21 @@ void set_oom_handler(OomHandler handler, void* user_data) noexcept {
 
 Allocator* system_allocator() noexcept { return &cmdeck::g_system_alloc; }
 Allocator* default_allocator() noexcept { return cmdeck::g_default_alloc; }
+Allocator* default_caching_allocator() noexcept { return cmdeck::g_default_alloc; }
+
+QuotaAllocator* QuotaAllocator::create(Allocator* upstream) {
+    Allocator* up = upstream ? upstream : default_allocator();
+    void* mem = up->alloc_bytes(sizeof(QuotaAllocator), alignof(QuotaAllocator));
+    return ::new (mem) QuotaAllocator(up);
+}
+
+void QuotaAllocator::destroySelf() noexcept {
+    Allocator* up = m_upstream;
+    this->~QuotaAllocator();
+    if (up) {
+        up->free_bytes(this, sizeof(QuotaAllocator), alignof(QuotaAllocator));
+    }
+}
 
 void set_default_allocator(Allocator* alloc) noexcept {
     cmdeck::g_default_alloc = alloc ? alloc : &cmdeck::g_system_alloc;
@@ -1120,7 +1157,222 @@ const CpuFeatures& sys_cpu_features() noexcept {
 }
 
 Optional<FixedString<32>> sys_ui_locale_bcp47() noexcept {
+    FixedString<32> tag{};
+    tag.assign("en-US");
+    return tag;
+}
+
+Optional<FixedString<32>> sys_locale_bcp47() noexcept {
+    FixedString<32> tag{};
+    tag.assign("en-US");
+    return tag;
+}
+
+String sys_locale(Allocator* alloc) {
+    return String::from("en-US", alloc ? alloc : default_allocator());
+}
+
+String sys_os_version(Allocator* alloc) {
+    return String::from("0.2.0", alloc ? alloc : default_allocator());
+}
+
+u64 sys_total_ram_bytes() noexcept {
+    return cmdeck::freestanding_total_ram_bytes();
+}
+
+u64 sys_available_ram_bytes() noexcept {
+    return cmdeck::freestanding_free_ram_bytes();
+}
+
+const CpuTopology& sys_cpu_topology() noexcept {
+    static Atomic<u8> s_state{0u};
+    static CpuTopology s_topo{};
+    const u32 n = sys_cpu_count();
+    if (s_state.load(MemoryOrder::Acquire) == 2u && s_topo.logical_cores == n) {
+        return s_topo;
+    }
+    u8 expected = 0u;
+    if (s_state.compare_exchange_strong(expected, 1u, MemoryOrder::AcqRel, MemoryOrder::Acquire) ||
+        s_topo.logical_cores != n) {
+        CpuTopology t{};
+        t.logical_cores = n;
+        t.physical_cores = n;
+        t.performance_cores = n;
+        t.efficiency_cores = 0u;
+        t.available_cores = n;
+        t.packages = 1u;
+        t.numa_nodes = 1u;
+        t.cache_line_bytes = kCacheLineSize;
+        t.l1d_bytes = 32u * 1024u;
+        t.l2_bytes = 512u * 1024u;
+        t.l3_bytes = 8u * 1024u * 1024u;
+        s_topo = t;
+        s_state.store(2u, MemoryOrder::Release);
+    } else {
+        while (s_state.load(MemoryOrder::Acquire) != 2u) {
+            cpu_pause();
+        }
+    }
+    return s_topo;
+}
+
+String sys_cpu_brand(Allocator* alloc) {
+    Allocator* a = alloc ? alloc : default_allocator();
+#if defined(__x86_64__) || defined(_M_X64)
+    u32 eax = 0u;
+    u32 ebx = 0u;
+    u32 ecx = 0u;
+    u32 edx = 0u;
+    cmdeck_cpuid_ex(0x80000000u, 0u, eax, ebx, ecx, edx);
+    if (eax >= 0x80000004u) {
+        u32 brandWords[12]{};
+        for (u32 i = 0u; i < 3u; ++i) {
+            cmdeck_cpuid_ex(0x80000002u + i, 0u,
+                            brandWords[i * 4u + 0u],
+                            brandWords[i * 4u + 1u],
+                            brandWords[i * 4u + 2u],
+                            brandWords[i * 4u + 3u]);
+        }
+        const char* raw = reinterpret_cast<const char*>(brandWords);
+        usize len = 0u;
+        while (len < 48u && raw[len] != '\0') {
+            ++len;
+        }
+        StringRef trimmed = StringRef(raw, len).trim();
+        if (!trimmed.empty()) {
+            return String::from(trimmed, a);
+        }
+    }
+#endif
+    return String::from(sys_cpu_arch(), a);
+}
+
+// ============================================================================
+// <keel/env.h> (in-memory thread-safe environment variable table)
+// ============================================================================
+
+namespace {
+
+struct BareEnvTable {
+    Mutex mu{};
+    Array<EnvEntry> entries{system_allocator()};
+    bool seeded = false;
+
+    void ensureSeededLocked() noexcept {
+        if (seeded) return;
+        seeded = true;
+        auto pushSeed = [this](StringRef k, StringRef v) {
+            EnvEntry e{};
+            e.name = String::from(k, system_allocator());
+            e.value = String::from(v, system_allocator());
+            entries.push_back(keel::move(e));
+        };
+        pushSeed("OS", "cmdeck");
+        pushSeed("HOME", "/data");
+        pushSeed("PWD", "/data");
+        pushSeed("TMPDIR", "/data/tmp");
+    }
+};
+
+[[nodiscard]] BareEnvTable& bare_env_table() noexcept {
+    alignas(BareEnvTable) static u8 s_storage[sizeof(BareEnvTable)];
+    static BareEnvTable* s_tbl = ::new (static_cast<void*>(s_storage)) BareEnvTable();
+    return *s_tbl;
+}
+
+[[nodiscard]] bool is_valid_env_name(StringRef name) noexcept {
+    if (name.empty()) return false;
+    for (usize i = 0u; i < name.size(); ++i) {
+        if (name[i] == '=' || name[i] == '\0') return false;
+    }
+    return true;
+}
+
+} // namespace
+
+Result<Array<EnvEntry>> env_list(Allocator* alloc) {
+    Allocator* a = alloc ? alloc : default_allocator();
+    BareEnvTable& tbl = bare_env_table();
+    LockGuard<Mutex> lk(tbl.mu);
+    tbl.ensureSeededLocked();
+    Array<EnvEntry> out(a);
+    out.reserve(tbl.entries.size());
+    for (usize i = 0u; i < tbl.entries.size(); ++i) {
+        EnvEntry c{};
+        c.name = String::from(tbl.entries[i].name.as_ref(), a);
+        c.value = String::from(tbl.entries[i].value.as_ref(), a);
+        out.push_back(keel::move(c));
+    }
+    return out;
+}
+
+Optional<String> env_get(StringRef name, Allocator* alloc) {
+    if (!is_valid_env_name(name)) return kNullOpt;
+    Allocator* a = alloc ? alloc : default_allocator();
+    BareEnvTable& tbl = bare_env_table();
+    LockGuard<Mutex> lk(tbl.mu);
+    tbl.ensureSeededLocked();
+    for (usize i = 0u; i < tbl.entries.size(); ++i) {
+        if (tbl.entries[i].name.as_ref() == name) {
+            return String::from(tbl.entries[i].value.as_ref(), a);
+        }
+    }
     return kNullOpt;
+}
+
+String env_get_or_empty(StringRef name, Allocator* alloc) {
+    Allocator* a = alloc ? alloc : default_allocator();
+    if (auto v = env_get(name, a); v.has_value()) {
+        return keel::move(*v);
+    }
+    return String(a);
+}
+
+bool env_has(StringRef name) noexcept {
+    if (!is_valid_env_name(name)) return false;
+    BareEnvTable& tbl = bare_env_table();
+    LockGuard<Mutex> lk(tbl.mu);
+    tbl.ensureSeededLocked();
+    for (usize i = 0u; i < tbl.entries.size(); ++i) {
+        if (tbl.entries[i].name.as_ref() == name) return true;
+    }
+    return false;
+}
+
+Error env_set(StringRef name, StringRef value) noexcept {
+    if (!is_valid_env_name(name)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    BareEnvTable& tbl = bare_env_table();
+    LockGuard<Mutex> lk(tbl.mu);
+    tbl.ensureSeededLocked();
+    for (usize i = 0u; i < tbl.entries.size(); ++i) {
+        if (tbl.entries[i].name.as_ref() == name) {
+            tbl.entries[i].value = String::from(value, system_allocator());
+            return Error::ok();
+        }
+    }
+    EnvEntry e{};
+    e.name = String::from(name, system_allocator());
+    e.value = String::from(value, system_allocator());
+    tbl.entries.push_back(keel::move(e));
+    return Error::ok();
+}
+
+Error env_unset(StringRef name) noexcept {
+    if (!is_valid_env_name(name)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    BareEnvTable& tbl = bare_env_table();
+    LockGuard<Mutex> lk(tbl.mu);
+    tbl.ensureSeededLocked();
+    for (usize i = 0u; i < tbl.entries.size(); ++i) {
+        if (tbl.entries[i].name.as_ref() == name) {
+            tbl.entries.erase(i);
+            return Error::ok();
+        }
+    }
+    return Error::ok();
 }
 
 u64 sys_uptime_ms() noexcept {

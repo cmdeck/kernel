@@ -850,4 +850,18 @@ double tgamma(double x) noexcept {
 }
 float tgammaf(float x) noexcept { return static_cast<float>(tgamma(static_cast<double>(x))); }
 
+double sin(double x) noexcept;
+double cos(double x) noexcept;
+
+void sincos(double x, double* s, double* c) noexcept {
+    if (s) *s = sin(x);
+    if (c) *c = cos(x);
+}
+
+void sincosf(float x, float* s, float* c) noexcept {
+    const double xd = static_cast<double>(x);
+    if (s) *s = static_cast<float>(sin(xd));
+    if (c) *c = static_cast<float>(cos(xd));
+}
+
 } // extern "C"

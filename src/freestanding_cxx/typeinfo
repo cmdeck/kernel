@@ -1,0 +1,26 @@
+#pragma once
+
+#include <cstddef>
+
+namespace std {
+
+class type_info {
+public:
+    virtual ~type_info() noexcept;
+
+    [[nodiscard]] const char* name() const noexcept {
+        return (__type_name && __type_name[0] == '*') ? (__type_name + 1) : __type_name;
+    }
+
+    [[nodiscard]] bool operator==(const type_info& rhs) const noexcept;
+    [[nodiscard]] bool operator!=(const type_info& rhs) const noexcept { return !(*this == rhs); }
+
+    type_info(const type_info&) = delete;
+    type_info& operator=(const type_info&) = delete;
+
+protected:
+    constexpr explicit type_info(const char* n) noexcept : __type_name(n) {}
+    const char* __type_name;
+};
+
+} // namespace std

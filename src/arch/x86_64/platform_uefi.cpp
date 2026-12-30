@@ -33,11 +33,14 @@ keel::i32 bare_kernel_main(cmdeck::PageBitmapAllocator& phys_pages,
                            const cmdeck::FramebufferInfo* fb) noexcept;
 }
 
-// PE/COFF C++ dynamic initializer section sentinels (.CRT$XCA < .CRT$XCU < .CRT$XCZ).
+// PE/COFF C++ dynamic initializer section sentinels (.CRT$XCA < .CRT$XCU < .CRT$XCZ) and PE ImageBase.
 using KeelBareCtorFn = void (*)();
 extern "C" {
+extern keel::u8 __ImageBase[];
 __attribute__((section(".CRT$XCA"), used)) KeelBareCtorFn g_keel_xc_a[1] = {nullptr};
 __attribute__((section(".CRT$XCZ"), used)) KeelBareCtorFn g_keel_xc_z[1] = {nullptr};
+__attribute__((section(".ctors"), used)) KeelBareCtorFn g_keel_ctors_a[1] = {nullptr};
+__attribute__((section(".ctors$zzz"), used)) KeelBareCtorFn g_keel_ctors_z[1] = {nullptr};
 }
 
 namespace cmdeck {
@@ -241,6 +244,7 @@ constinit EfiRuntimeServices* g_efi_rt = nullptr;
 constinit bool g_has_boot_current = false;
 constinit u16 g_boot_current = 0u;
 constinit Atomic<bool> g_efi_rt_busy{false};
+constinit Atomic<bool> g_efi_rt_done{false};
 constinit IrqSpinLock g_efi_rt_call_lock{};
 constinit EfiRtScratch g_efi_rt_scratch{};
 alignas(16) constinit u8 g_efi_rt_stack[65536]{};
@@ -347,6 +351,7 @@ void efi_rt_exec_on_current_cpu() noexcept {
 
 void efi_rt_thread_entry(void* /*arg*/) noexcept {
     efi_rt_exec_on_current_cpu();
+    g_efi_rt_done.store(true, MemoryOrder::Release);
 }
 
 void run_efi_rt_op_on_bsp(u8 op, u16 arg_val, u16& out_val, u64& out_status) noexcept {
@@ -355,16 +360,32 @@ void run_efi_rt_op_on_bsp(u8 op, u16 arg_val, u16& out_val, u64& out_status) noe
     if (!g_efi_rt) {
         return;
     }
-    while (g_efi_rt_busy.exchange(true, MemoryOrder::Acquire)) {
-        if (sched_is_active()) {
-            sched_sleep_ns(1000000ULL);
-        } else {
-            cpu_relax();
+    if (g_efi_rt_busy.exchange(true, MemoryOrder::Acquire)) {
+        // Bounded wait (up to 500 ms) so emergency reboots from an AP core never deadlock if BSP is wedged.
+        const u64 wait_start_ticks = monotonic_ticks();
+        const u64 freq_hz = monotonic_freq_hz();
+        const u64 max_wait_ticks = (freq_hz > 0u) ? (freq_hz / 2u) : 1000000000ULL;
+        while (g_efi_rt_busy.exchange(true, MemoryOrder::Acquire)) {
+            if ((monotonic_ticks() - wait_start_ticks) >= max_wait_ticks) {
+                out_status = (usize{1} << 63) | 18u; // EFI_TIMEOUT
+                return;
+            }
+            if (sched_is_active()) {
+                sched_sleep_ns(1000000ULL);
+            } else {
+                cpu_relax();
+            }
         }
     }
+    bool release_busy = true;
     struct BusyGuard {
-        ~BusyGuard() noexcept { g_efi_rt_busy.store(false, MemoryOrder::Release); }
-    } busy_guard{};
+        bool* release_ptr;
+        ~BusyGuard() noexcept {
+            if (release_ptr && *release_ptr) {
+                g_efi_rt_busy.store(false, MemoryOrder::Release);
+            }
+        }
+    } busy_guard{&release_busy};
     static constexpr u16 kBootNextName[] = {
         u'B', u'o', u'o', u't', u'N', u'e', u'x', u't', u'\0'
     };
@@ -378,8 +399,9 @@ void run_efi_rt_op_on_bsp(u8 op, u16 arg_val, u16& out_val, u64& out_status) noe
     g_efi_rt_scratch.val16 = arg_val;
     g_efi_rt_scratch.status = (usize{1} << 63) | 3u;
     g_efi_rt_scratch.op = op;
+    g_efi_rt_done.store(false, MemoryOrder::Release);
 
-    if (!sched_is_active()) {
+    if (!sched_is_active() || current_cpu_id() == 0u) {
         efi_rt_exec_on_current_cpu();
     } else {
         SchedThreadOptions opts{};
@@ -389,7 +411,26 @@ void run_efi_rt_op_on_bsp(u8 op, u16 arg_val, u16& out_val, u64& out_status) noe
         opts.cpu_affinity_mask = u64{1};
         auto sp = sched_spawn_thread_ex(&efi_rt_thread_entry, nullptr, opts);
         if (sp.is_ok()) {
-            keel::discard(sched_join_thread(sp.value()));
+            const u64 t0 = monotonic_ticks();
+            const u64 freq_hz = monotonic_freq_hz();
+            const u64 timeout_ticks = (freq_hz > 0u) ? (freq_hz / 2u) : 1000000000ULL;
+            bool finished = false;
+            while ((monotonic_ticks() - t0) < timeout_ticks) {
+                if (g_efi_rt_done.load(MemoryOrder::Acquire)) {
+                    finished = true;
+                    break;
+                }
+                sched_sleep_ns(1000000ULL);
+            }
+            if (finished) {
+                keel::discard(sched_join_thread(sp.value()));
+            } else {
+                // BSP (CPU 0) did not schedule `efi_rt_bsp` within 500 ms (e.g., halted after panic);
+                // keep `g_efi_rt_busy` latched and return EFI_TIMEOUT so hardware reset proceeds.
+                release_busy = false;
+                out_status = (usize{1} << 63) | 18u; // EFI_TIMEOUT
+                return;
+            }
         } else {
             return;
         }
@@ -570,6 +611,14 @@ void run_global_constructors() noexcept {
     for (KeelBareCtorFn* fn = g_keel_xc_a + 1; fn < g_keel_xc_z; ++fn) {
         if (*fn) {
             (*fn)();
+        }
+    }
+    // Under `/lldmingw`, `lld-link` merges `.ctors` into `.rdata`; walk `[g_keel_ctors_a + 1, g_keel_ctors_z)`.
+    for (KeelBareCtorFn* fn = g_keel_ctors_a + 1; fn < g_keel_ctors_z; ++fn) {
+        const KeelBareCtorFn f = *fn;
+        const usize raw = reinterpret_cast<usize>(f);
+        if (raw != 0u && raw != ~usize{0}) {
+            f();
         }
     }
 }
