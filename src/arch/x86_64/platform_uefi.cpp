@@ -1216,7 +1216,7 @@ void x86_64_render_panic_screen(StringRef headline) noexcept {
     const u32 pad_x = 16u;
     u32 y = 14u;
 
-    early_gop_draw_text(pad_x, y, "KEEL::BARE / GUIKIT x86_64 HARDWARE DIAGNOSTIC HALT", amber, bar, scale);
+    early_gop_draw_text(pad_x, y, "CMDECK x86_64 HARDWARE DIAGNOSTIC HALT", amber, bar, scale);
     y = 56u;
     early_gop_draw_text(pad_x, y, headline, white, bg, scale);
     y += line_h;
@@ -1295,11 +1295,11 @@ void x86_64_render_panic_screen(StringRef headline) noexcept {
 
 extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_ptr) noexcept {
     cmdeck::serial_init();
-    cmdeck::console_write("[KEEL-BARE] UEFI x86_64 entry reached\n");
+    cmdeck::console_write("[CMDECK] UEFI x86_64 entry reached\n");
 
     auto* st = static_cast<cmdeck::EfiSystemTable*>(system_table_ptr);
     if (!st || !st->boot_services) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: invalid UEFI SystemTable\n");
+        cmdeck::console_write("[CMDECK] FATAL: invalid UEFI SystemTable\n");
         cmdeck::qemu_exit(false);
     }
     auto* bs = st->boot_services;
@@ -1502,7 +1502,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
                                cmdeck::kEfiLoaderData,
                                cmdeck::kBootHeapPages,
                                &alloc_base) != cmdeck::kEfiSuccess) {
-            cmdeck::console_write("[KEEL-BARE] FATAL: UEFI AllocatePages failed\n");
+            cmdeck::console_write("[CMDECK] FATAL: UEFI AllocatePages failed\n");
             cmdeck::qemu_exit(false);
         }
     }
@@ -1592,7 +1592,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     }
 
     if (!exited) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: ExitBootServices failed\n");
+        cmdeck::console_write("[CMDECK] FATAL: ExitBootServices failed\n");
         cmdeck::qemu_exit(false);
     }
     cmdeck::early_gop_draw_stage(3u);
@@ -1642,7 +1642,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         keel::MutArrayRef<keel::u64>(cmdeck::g_boot_bitmap, cmdeck::kBootBitmapWords)
     );
     if (err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize boot PageBitmapAllocator\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize boot PageBitmapAllocator\n");
         cmdeck::qemu_exit(false);
     }
 
@@ -1685,7 +1685,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
         (pt_pool_base != 0u) ? &boot_pt_pool : nullptr
     );
     if (mmu_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize x86_64 4-level MMU\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize x86_64 4-level MMU\n");
         cmdeck::qemu_exit(false);
     }
     cmdeck::freestanding_bind_page_allocator(cmdeck::g_boot_pages);
@@ -1694,7 +1694,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     // 8. Initialize BSP hardware TLS (%gs:0x58 + IA32_FS_BASE) before global C++ constructors.
     const keel::Error tls_err = cmdeck::tls_init_early_bsp();
     if (tls_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize BSP TLS\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize BSP TLS\n");
         cmdeck::qemu_exit(false);
     }
 
@@ -1743,14 +1743,14 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     cmdeck::early_gop_draw_breadcrumb("[6.1] LAPIC & IOAPIC");
     const keel::Error irq_err = cmdeck::irq_init_controller();
     if (irq_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize Local APIC\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize Local APIC\n");
         cmdeck::qemu_exit(false);
     }
     const cmdeck::BoardProfile& board = cmdeck::select_board_for_acpi(cmdeck::g_acpi_info);
     cmdeck::early_gop_draw_breadcrumb("[6.2] LAPIC Timer");
     const keel::Error tmr_err = cmdeck::timer_init_periodic(1000u);
     if (tmr_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to start LAPIC timer\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to start LAPIC timer\n");
         cmdeck::qemu_exit(false);
     }
 
@@ -1764,7 +1764,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     cmdeck::early_gop_draw_breadcrumb("[7.1] Scheduler Init");
     const keel::Error sched_err = cmdeck::sched_init(cmdeck::g_boot_pages);
     if (sched_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize SMP scheduler\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize SMP scheduler\n");
         cmdeck::qemu_exit(false);
     }
 
@@ -1772,7 +1772,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
     cmdeck::drv_loader_init(cmdeck::g_boot_pages);
     cmdeck::process_subsystem_init(cmdeck::g_boot_pages);
 
-    keel::println("[KEEL-BARE] ExitBootServices ok: board={} map_entries={} ram_mib={} pool_pages={} spans={} gop={}",
+    keel::println("[CMDECK] ExitBootServices ok: board={} map_entries={} ram_mib={} pool_pages={} spans={} gop={}",
                   board.name,
                   map_entries,
                   usable_ram_bytes / (1024ULL * 1024ULL),
@@ -1784,7 +1784,7 @@ extern "C" keel::usize EFIAPI efi_main(void* image_handle, void* system_table_pt
                       cmdeck::g_boot_current,
                       cmdeck::g_efi_rt ? "yes" : "no");
     }
-    keel::println("[KEEL-BARE] ACPI: cpus={} online_cpus={} lapic=0x{:x} ecam=0x{:x} hpet=0x{:x} tsc_hz={}",
+    keel::println("[CMDECK] ACPI: cpus={} online_cpus={} lapic=0x{:x} ecam=0x{:x} hpet=0x{:x} tsc_hz={}",
                   cmdeck::g_acpi_info.cpu_count,
                   online_cpus,
                   cmdeck::g_acpi_info.lapic_phys,

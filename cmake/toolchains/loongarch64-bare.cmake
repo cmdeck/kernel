@@ -101,5 +101,5 @@ endif()
 set(CMAKE_C_LINK_EXECUTABLE "\"${KEEL_LLD}\" <CMAKE_C_LINK_FLAGS> <LINK_FLAGS> <OBJECTS> -o <TARGET> <LINK_LIBRARIES>")
 set(CMAKE_CXX_LINK_EXECUTABLE "\"${KEEL_LLD}\" <CMAKE_CXX_LINK_FLAGS> <LINK_FLAGS> <OBJECTS> -o <TARGET> <LINK_LIBRARIES>")
 
-set(KEEL_BARE_ARCH "loongarch64" CACHE INTERNAL "Target bare-metal architecture")
-set(KEEL_BARE_FREESTANDING ON CACHE BOOL "Build keel_bare in freestanding mode" FORCE)
+set(CMDECK_ARCH "loongarch64" CACHE INTERNAL "Target bare-metal architecture")
+set(CMDECK_KERNEL_FREESTANDING ON CACHE BOOL "Build cmdeck_kernel in freestanding mode" FORCE)

@@ -760,7 +760,7 @@ void user_process_check_pending_kill_on_return() noexcept {
 [[noreturn]] void user_process_terminate_from_trap(i32 exit_code, u64 fault_pc, u64 fault_addr) noexcept {
     auto* p = static_cast<UserProcess*>(sched_current_user_process());
     if (!p) {
-        console_write("\n[KEEL-BARE] FATAL: user trap with no bound UserProcess\n");
+        console_write("\n[CMDECK] FATAL: user trap with no bound UserProcess\n");
         qemu_exit(false);
     }
     finish_current_user_process(p, exit_code, fault_pc, fault_addr);

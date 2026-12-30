@@ -517,7 +517,7 @@ void set_oom_handler(OomHandler handler, void* user_data) noexcept {
     if (cmdeck::g_oom_handler) {
         cmdeck::g_oom_handler(size, align, cmdeck::g_oom_user_data);
     }
-    cmdeck::console_write("[KEEL-BARE] FATAL: out of memory\n");
+    cmdeck::console_write("[CMDECK] FATAL: out of memory\n");
     cmdeck::qemu_exit(false);
 }
 

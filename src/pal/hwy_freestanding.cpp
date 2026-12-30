@@ -135,7 +135,7 @@ HWY_DLLEXPORT HWY_NORETURN void Abort(const char* file, int line, const char* /*
     if (g_abort_func) {
         g_abort_func(file, line, "Highway SIMD abort");
     }
-    cmdeck::console_write("[KEEL-BARE] FATAL: Highway SIMD abort\n");
+    cmdeck::console_write("[CMDECK] FATAL: Highway SIMD abort\n");
     cmdeck::halt_forever();
 }
 

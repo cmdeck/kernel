@@ -6,7 +6,7 @@
 #include "cmdeck/kernel/spinlock.h"
 #include "keel/fs.h"
 #include "keel/time.h"
-#if defined(KEEL_BARE_HAS_KEEL_CRYPTO) || defined(CMDECK_HAS_KEEL_CRYPTO)
+#if defined(CMDECK_HAS_KEEL_CRYPTO)
 #include "cmdeck/kernel/drv_dev_key.h"
 #include "keel/crypto/curve25519.h"
 #endif
@@ -232,7 +232,7 @@ constinit IrqSpinLock g_drv_list_lock{};
 constinit LoadedModule g_modules[kMaxLoadedModules]{};
 constinit LoadedModule* g_initializing_mod = nullptr;
 
-#if defined(KEEL_BARE_HAS_KEEL_CRYPTO) || defined(CMDECK_HAS_KEEL_CRYPTO)
+#if defined(CMDECK_HAS_KEEL_CRYPTO)
 bool crypto_ed25519_verify_adapter(const StaticArray<u8, 32>& pub_key,
                                    ByteRef message,
                                    const StaticArray<u8, 64>& signature) noexcept {
@@ -400,7 +400,7 @@ void unmap_and_free_module(LoadedModule& mod) noexcept {
 
 void drv_loader_init(PageBitmapAllocator& pages) noexcept {
     g_drv_pages = &pages;
-#if defined(KEEL_BARE_HAS_KEEL_CRYPTO) || defined(CMDECK_HAS_KEEL_CRYPTO)
+#if defined(CMDECK_HAS_KEEL_CRYPTO)
     drv_set_ed25519_verifier(&crypto_ed25519_verify_adapter);
     keel::discard(drv_add_trusted_key(kCmdeckDevKeyId, kCmdeckDevPubKey));
 #endif

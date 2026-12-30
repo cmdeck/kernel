@@ -181,7 +181,7 @@ void bare_x86_64_handle_exception(X86TrapFrame* frame) noexcept {
                         frame->vector, frame->error_code, frame->rip, frame->cs, frame->rsp);
     }
     const StringRef panic_line(panic_buf, pn);
-    console_write("\n[KEEL-BARE] ");
+    console_write("\n[CMDECK] ");
     console_write(panic_line);
     console_write("\n");
     x86_64_render_panic_screen(panic_line);

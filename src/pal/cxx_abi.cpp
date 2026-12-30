@@ -217,7 +217,7 @@ void _Init_thread_abort(int* p_once) noexcept {
 } // extern "C"
 
 // Deleting destructors on virtual classes (both Itanium and MSVC ABIs) reference global operator delete.
-// Raw heap `delete` is forbidden in keel::bare; trap if ever reached.
+// Raw heap `delete` is forbidden in cmdeck; trap if ever reached.
 void operator delete(void*) noexcept {
     cmdeck::halt_forever();
 }

@@ -315,7 +315,7 @@ extern "C" void bare_loongarch64_handle_trap(cmdeck::LoongArch64TrapFrame* frame
     }
 
     char num[32]{};
-    cmdeck::console_write("\n[KEEL-BARE] PANIC: LoongArch64 exception ecode=");
+    cmdeck::console_write("\n[CMDECK] PANIC: LoongArch64 exception ecode=");
     cmdeck::console_write(
         keel::format_u64_to(ecode, 10, false, keel::MutStringRef(num, sizeof(num)))
     );
@@ -387,7 +387,7 @@ extern "C" void bare_loongarch64_entry(keel::u64 a0, keel::u64 a1, keel::u64 a2)
         keel::MutArrayRef<keel::u64>(cmdeck::g_boot_bitmap, cmdeck::kBootBitmapWords)
     );
     if (err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize boot PageBitmapAllocator\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize boot PageBitmapAllocator\n");
         cmdeck::qemu_exit(false);
     }
 
@@ -411,7 +411,7 @@ extern "C" void bare_loongarch64_entry(keel::u64 a0, keel::u64 a1, keel::u64 a2)
     // 3. Switch from DA=1 physical mode to 4-level paged Higher-Half MMU (PGDL/PGDH + W^X + Null trap).
     const keel::Error mmu_err = cmdeck::loongarch64_init_mmu(cmdeck::g_boot_pages, ram_slice);
     if (mmu_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize LoongArch64 4-level MMU\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize LoongArch64 4-level MMU\n");
         cmdeck::qemu_exit(false);
     }
     cmdeck::freestanding_bind_page_allocator(cmdeck::g_boot_pages);
@@ -428,7 +428,7 @@ extern "C" void bare_loongarch64_entry(keel::u64 a0, keel::u64 a1, keel::u64 a2)
     cmdeck::cpu_init_bsp(keel::as<keel::u32>(cpuid & 0x3FFULL));
     const keel::Error tls_err = cmdeck::tls_init_early_bsp();
     if (tls_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize BSP TLS\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize BSP TLS\n");
         cmdeck::qemu_exit(false);
     }
 
@@ -438,13 +438,13 @@ extern "C" void bare_loongarch64_entry(keel::u64 a0, keel::u64 a1, keel::u64 a2)
     // 6. Initialize eiointc/pch-msi, select active BoardProfile, and start 1000 Hz periodic hardware timer.
     const keel::Error irq_err = cmdeck::irq_init_controller();
     if (irq_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize LoongArch64 eiointc\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize LoongArch64 eiointc\n");
         cmdeck::qemu_exit(false);
     }
     const cmdeck::BoardProfile& board = cmdeck::select_board_for_fdt(cmdeck::g_fdt_summary);
     const keel::Error tmr_err = cmdeck::timer_init_periodic(1000u);
     if (tmr_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to start LoongArch64 timer\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to start LoongArch64 timer\n");
         cmdeck::qemu_exit(false);
     }
 
@@ -455,7 +455,7 @@ extern "C" void bare_loongarch64_entry(keel::u64 a0, keel::u64 a1, keel::u64 a2)
     // 8. Initialize preemptive SMP scheduler across all online cores.
     const keel::Error sched_err = cmdeck::sched_init(cmdeck::g_boot_pages);
     if (sched_err.is_err()) {
-        cmdeck::console_write("[KEEL-BARE] FATAL: failed to initialize SMP scheduler\n");
+        cmdeck::console_write("[CMDECK] FATAL: failed to initialize SMP scheduler\n");
         cmdeck::qemu_exit(false);
     }
 
@@ -464,26 +464,26 @@ extern "C" void bare_loongarch64_entry(keel::u64 a0, keel::u64 a1, keel::u64 a2)
     cmdeck::process_subsystem_init(cmdeck::g_boot_pages);
 
     // 10. Optional QEMU fw_cfg + ramfb framebuffer bring-up.
-#ifndef KEEL_BARE_RAMFB_WIDTH
-#define KEEL_BARE_RAMFB_WIDTH 1280u
+#ifndef CMDECK_RAMFB_WIDTH
+#define CMDECK_RAMFB_WIDTH 1280u
 #endif
-#ifndef KEEL_BARE_RAMFB_HEIGHT
-#define KEEL_BARE_RAMFB_HEIGHT 800u
+#ifndef CMDECK_RAMFB_HEIGHT
+#define CMDECK_RAMFB_HEIGHT 800u
 #endif
     bool has_ramfb = false;
     if (cmdeck::g_fdt_summary.fw_cfg_base != 0u) {
         const keel::Error fb_err = cmdeck::ramfb_init_from_fw_cfg(
             cmdeck::g_boot_pages,
             cmdeck::g_fdt_summary.fw_cfg_base,
-            KEEL_BARE_RAMFB_WIDTH,
-            KEEL_BARE_RAMFB_HEIGHT,
+            CMDECK_RAMFB_WIDTH,
+            CMDECK_RAMFB_HEIGHT,
             cmdeck::g_ramfb_dma,
             cmdeck::g_fb_info
         );
         has_ramfb = fb_err.is_ok();
     }
 
-    keel::println("[KEEL-BARE] FDT: board={} ram={}MiB pool_pages={} spans={} cpus={} online_cpus={} uart=0x{:x} fw_cfg=0x{:x} pch_msi=0x{:x} pcie_ecam=0x{:x} tb={}Hz rsv={}",
+    keel::println("[CMDECK] FDT: board={} ram={}MiB pool_pages={} spans={} cpus={} online_cpus={} uart=0x{:x} fw_cfg=0x{:x} pch_msi=0x{:x} pcie_ecam=0x{:x} tb={}Hz rsv={}",
                   board.name,
                   total_ram_bytes / (1024ULL * 1024ULL),
                   cmdeck::g_boot_pages.total_pages(),

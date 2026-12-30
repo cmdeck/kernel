@@ -55,5 +55,5 @@ if(DEFINED CACHE{CMAKE_CXX_FLAGS_RELEASE} AND "${CMAKE_CXX_FLAGS_RELEASE}" STREQ
     set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG" CACHE STRING "Flags used by the CXX compiler during RELEASE builds." FORCE)
 endif()
 
-set(KEEL_BARE_ARCH "x86_64" CACHE INTERNAL "Target bare-metal architecture")
-set(KEEL_BARE_FREESTANDING ON CACHE BOOL "Build keel_bare in freestanding mode" FORCE)
+set(CMDECK_ARCH "x86_64" CACHE INTERNAL "Target bare-metal architecture")
+set(CMDECK_KERNEL_FREESTANDING ON CACHE BOOL "Build cmdeck_kernel in freestanding mode" FORCE)

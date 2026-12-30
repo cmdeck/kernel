@@ -388,7 +388,7 @@ void apply_mtrr_table_hw(const MtrrVarRange* ranges, usize hw_vcnt, u64 def_type
 void log_mtrr_line(u64 fb_phys, u64 fb_size, StringRef mode, usize range_count) noexcept {
     char buf[160]{};
     const usize n = format_buf(buf, sizeof(buf),
-                               "[KEEL-BARE] MTRR: fb=0x{:x} size={} mode={} ranges={}\n",
+                               "[CMDECK] MTRR: fb=0x{:x} size={} mode={} ranges={}\n",
                                fb_phys, fb_size, mode, range_count);
     console_write(StringRef(buf, n));
 }
