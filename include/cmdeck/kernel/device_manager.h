@@ -181,6 +181,8 @@ public:
     [[nodiscard]] FixedString<64> network_endpoint_summary(u16 port = 7777u) const noexcept;
     void start_network_async(StringRef cmdline, u32 dhcp_timeout_ms = 2500u) noexcept;
     [[nodiscard]] Error reconfigure_network_ipv4(StringRef ip_cidr_or_dhcp, u32 dhcp_timeout_ms = 2500u) noexcept;
+    [[nodiscard]] u32 network_mtu() const noexcept;
+    [[nodiscard]] Error reconfigure_network_mtu(u32 new_mtu) noexcept;
 
     // --- Custom driver ABI service bus (for driver <-> driver / .drv registration) ---
     [[nodiscard]] Error register_service(StringRef name, void* ptr) noexcept;

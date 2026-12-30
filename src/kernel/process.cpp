@@ -4,6 +4,7 @@
 #include "cmdeck/kernel/elf.h"
 #include "cmdeck/kernel/ipc_kernel.h"
 #include "cmdeck/kernel/mmu.h"
+#include "cmdeck/kernel/net_stack.h"
 #include "cmdeck/kernel/random.h"
 #include "cmdeck/kernel/sched.h"
 #include "cmdeck/kernel/spinlock.h"
@@ -42,6 +43,9 @@ enum class HandleKind : u8 {
     Shm = 5,
     Channel = 6,
     ChildProc = 7,
+    UdpSock = 8,
+    TcpConnSock = 9,
+    TcpListenSock = 10,
 };
 
 struct HandleSlot {
@@ -52,6 +56,8 @@ struct HandleSlot {
     IpcChannel* chan = nullptr;
     u8 chan_endpoint = 0u;
     void* child_proc = nullptr;
+    u64 net_handle = kInvalidNetHandle;
+    u64 io_timeout_ms = 30000u;
 };
 
 enum class VmRegionKind : u8 {
@@ -109,6 +115,9 @@ struct UserProcess {
     Array<String> args{};
     String cwd{};
 
+    Atomic<bool> net_bounce_busy{false};
+    Array<u8> net_bounce{};
+
     u64 last_fault_pc = 0u;
     u64 last_fault_addr = 0u;
 
@@ -121,7 +130,8 @@ struct UserProcess {
           stdout_buf(system_allocator()),
           stderr_buf(system_allocator()),
           args(system_allocator()),
-          cwd(system_allocator()) {}
+          cwd(system_allocator()),
+          net_bounce(system_allocator()) {}
 };
 
 constinit PageBitmapAllocator* g_proc_pages = nullptr;
@@ -268,6 +278,17 @@ void close_handle_slot(HandleSlot& h) noexcept {
         break;
     case HandleKind::ChildProc:
         if (copy.child_proc) process_release(static_cast<UserProcess*>(copy.child_proc));
+        break;
+    case HandleKind::UdpSock:
+        if (copy.net_handle != kInvalidNetHandle) {
+            keel::discard(kernel_net_stack().udp_close(copy.net_handle));
+        }
+        break;
+    case HandleKind::TcpConnSock:
+    case HandleKind::TcpListenSock:
+        if (copy.net_handle != kInvalidNetHandle) {
+            keel::discard(kernel_net_stack().tcp_close(copy.net_handle));
+        }
         break;
     default:
         break;
@@ -530,6 +551,51 @@ void user_thread_entry(void* arg) noexcept {
     return Error::ok();
 }
 
+struct NetBounceLease {
+    UserProcess* owner = nullptr;
+    Array<u8> fallback;
+    u8* ptr = nullptr;
+    usize cap = 0u;
+
+    explicit NetBounceLease(UserProcess& p, usize needed) noexcept
+        : fallback(default_allocator()) {
+        if (needed == 0u) return;
+        if (!p.net_bounce_busy.exchange(true, MemoryOrder::Acquire)) {
+            if (p.net_bounce.size() < needed) {
+                p.net_bounce.resize(needed, u8{0});
+                if (p.net_bounce.size() < needed) {
+                    p.net_bounce_busy.store(false, MemoryOrder::Release);
+                    return;
+                }
+            }
+            owner = &p;
+            ptr = p.net_bounce.data();
+            cap = needed;
+            return;
+        }
+        fallback.resize(needed, u8{0});
+        if (fallback.size() >= needed) {
+            ptr = fallback.data();
+            cap = needed;
+        }
+    }
+
+    ~NetBounceLease() noexcept {
+        if (owner != nullptr) {
+            owner->net_bounce_busy.store(false, MemoryOrder::Release);
+        }
+    }
+
+    NetBounceLease(const NetBounceLease&) = delete;
+    NetBounceLease& operator=(const NetBounceLease&) = delete;
+
+    [[nodiscard]] bool valid(usize needed) const noexcept {
+        return needed == 0u || (ptr != nullptr && cap >= needed);
+    }
+    [[nodiscard]] ByteRef as_ref() const noexcept { return ByteRef(ptr, cap); }
+    [[nodiscard]] MutByteRef as_mut_ref() noexcept { return MutByteRef(ptr, cap); }
+};
+
 [[nodiscard]] i64 sys_io_read_impl(UserProcess& p, u64 handle_idx, u64 user_dst_va, usize len) noexcept {
     if (handle_idx >= kMaxUserHandles) return sys_err_code(ErrorCode::InvalidArgument);
     HandleSlot slot{};
@@ -571,6 +637,31 @@ void user_thread_entry(void* arg) noexcept {
         }
         return as<i64>(got);
     }
+    if (slot.kind == HandleKind::TcpConnSock) {
+        const usize tcp_cap = keel::min<usize>(len, 262144u);
+        if (tcp_cap <= sizeof(bounce)) {
+            auto rr = kernel_net_stack().tcp_read(slot.net_handle, MutByteRef(bounce, tcp_cap),
+                                                  slot.io_timeout_ms, &p.kill_requested);
+            if (rr.is_err()) return sys_err_code(rr.error().code);
+            const usize got = rr.value();
+            if (got > 0u) {
+                const Error ce = copy_to_user(user_dst_va, bounce, got);
+                if (ce.is_err()) return sys_err_code(ce.code);
+            }
+            return as<i64>(got);
+        }
+        NetBounceLease lease(p, tcp_cap);
+        if (!lease.valid(tcp_cap)) return sys_err_code(ErrorCode::OutOfRange);
+        auto rr = kernel_net_stack().tcp_read(slot.net_handle, lease.as_mut_ref(),
+                                              slot.io_timeout_ms, &p.kill_requested);
+        if (rr.is_err()) return sys_err_code(rr.error().code);
+        const usize got = rr.value();
+        if (got > 0u) {
+            const Error ce = copy_to_user(user_dst_va, lease.ptr, got);
+            if (ce.is_err()) return sys_err_code(ce.code);
+        }
+        return as<i64>(got);
+    }
     return sys_err_code(ErrorCode::NotSupported);
 }
 
@@ -585,6 +676,29 @@ void user_thread_entry(void* arg) noexcept {
         return sys_err_code(ErrorCode::InvalidArgument);
     }
     if (len == 0u) return 0;
+
+    if (slot.kind == HandleKind::TcpConnSock && len > kMaxIoBounce) {
+        const usize chunk_cap = keel::min<usize>(len, 262144u);
+        NetBounceLease lease(p, chunk_cap);
+        if (lease.valid(chunk_cap)) {
+            usize total = 0u;
+            while (total < len) {
+                const usize take = keel::min<usize>(len - total, chunk_cap);
+                const Error ce = copy_from_user(lease.ptr, user_src_va + as<u64>(total), take);
+                if (ce.is_err()) {
+                    return (total > 0u) ? as<i64>(total) : sys_err_code(ce.code);
+                }
+                auto wr = kernel_net_stack().tcp_write(slot.net_handle, ByteRef(lease.ptr, take),
+                                                       slot.io_timeout_ms, &p.kill_requested);
+                if (wr.is_err()) {
+                    return (total > 0u) ? as<i64>(total) : sys_err_code(wr.error().code);
+                }
+                total += wr.value();
+                if (wr.value() < take) break;
+            }
+            return as<i64>(total);
+        }
+    }
 
     u8 bounce[kMaxIoBounce]{};
     usize total = 0u;
@@ -609,6 +723,14 @@ void user_thread_entry(void* arg) noexcept {
             total += take;
         } else if (slot.kind == HandleKind::VfsFile) {
             auto wr = kernel_vfs().write(slot.vfs_handle, ByteRef(bounce, take));
+            if (wr.is_err()) {
+                return (total > 0u) ? as<i64>(total) : sys_err_code(wr.error().code);
+            }
+            total += wr.value();
+            if (wr.value() < take) break;
+        } else if (slot.kind == HandleKind::TcpConnSock) {
+            auto wr = kernel_net_stack().tcp_write(slot.net_handle, ByteRef(bounce, take),
+                                                   slot.io_timeout_ms, &p.kill_requested);
             if (wr.is_err()) {
                 return (total > 0u) ? as<i64>(total) : sys_err_code(wr.error().code);
             }
@@ -967,14 +1089,227 @@ i64 kernel_dispatch_syscall(u64 num, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         return ce.is_ok() ? as<i64>(len) : sys_err_code(ce.code);
     }
 
-    case SyscallId::TcpConnect:
+    case SyscallId::TcpConnect: {
+        // a0 = remote_ipv4_host, a1 = remote_port, a2 = timeout_ms, a3 = recv_buf_bytes (0 = default)
+        const NetEndpoint remote{NetIpv4::from_u32_host(as<u32>(a0)), as<u16>(a1 & 0xFFFFu)};
+        const u64 timeout_ms = (a2 == 0u) ? 10000ULL : a2;
+        auto cr = kernel_net_stack().tcp_connect(remote, NetIpv4::any(), 0u, timeout_ms,
+                                                 &p->kill_requested, true, as<usize>(a3), 0u);
+        if (cr.is_err()) return sys_err_code(cr.error().code);
+        HandleSlot slot{};
+        slot.kind = HandleKind::TcpConnSock;
+        slot.rights = kRightRead | kRightWrite;
+        slot.net_handle = cr.value();
+        slot.io_timeout_ms = 30000u;
+        const i64 hid = alloc_handle_slot(*p, slot);
+        if (hid < 0) keel::discard(kernel_net_stack().tcp_close(cr.value()));
+        return hid;
+    }
+
+    case SyscallId::TcpListen: {
+        // a0 = bind_ipv4_host, a1 = bind_port, a2 = backlog
+        const u32 backlog = (a2 == 0u) ? 32u : as<u32>(a2);
+        auto lr = kernel_net_stack().tcp_listen(NetIpv4::from_u32_host(as<u32>(a0)),
+                                                as<u16>(a1 & 0xFFFFu), backlog);
+        if (lr.is_err()) return sys_err_code(lr.error().code);
+        HandleSlot slot{};
+        slot.kind = HandleKind::TcpListenSock;
+        slot.rights = kRightRead;
+        slot.net_handle = lr.value();
+        const i64 hid = alloc_handle_slot(*p, slot);
+        if (hid < 0) keel::discard(kernel_net_stack().tcp_close(lr.value()));
+        return hid;
+    }
+
+    case SyscallId::TcpAccept: {
+        // a0 = listener_handle, a1 = timeout_ms, a2 = optional user ptr to CmdeckSysEndpointV4
+        if (a0 >= kMaxUserHandles) return sys_err_code(ErrorCode::InvalidArgument);
+        u64 listen_nh = kInvalidNetHandle;
+        {
+            IrqSpinLockGuard lk(p->lock);
+            const HandleSlot& s = p->handles[as<usize>(a0)];
+            if (s.kind != HandleKind::TcpListenSock) return sys_err_code(ErrorCode::InvalidArgument);
+            listen_nh = s.net_handle;
+        }
+        auto ar = kernel_net_stack().tcp_accept(listen_nh, a1, kInvalidNetHandle, &p->kill_requested);
+        if (ar.is_err()) return sys_err_code(ar.error().code);
+        if (a2 != 0u) {
+            if (auto pr = kernel_net_stack().tcp_peer_addr(ar.value()); pr.is_ok()) {
+                const CmdeckSysEndpointV4 ep{pr.value().ip.to_u32_host(), pr.value().port, 0u};
+                if (const Error ce = copy_to_user(a2, &ep, sizeof(ep)); ce.is_err()) {
+                    keel::discard(kernel_net_stack().tcp_close(ar.value()));
+                    return sys_err_code(ce.code);
+                }
+            }
+        }
+        HandleSlot slot{};
+        slot.kind = HandleKind::TcpConnSock;
+        slot.rights = kRightRead | kRightWrite;
+        slot.net_handle = ar.value();
+        slot.io_timeout_ms = 30000u;
+        const i64 hid = alloc_handle_slot(*p, slot);
+        if (hid < 0) keel::discard(kernel_net_stack().tcp_close(ar.value()));
+        return hid;
+    }
+
+    case SyscallId::UdpOpen: {
+        // a0 = bind_ipv4_host, a1 = bind_port, a2 = optional recv_buf_bytes (e.g. 25 * 1024 * 1024)
+        auto ur = kernel_net_stack().udp_open(NetIpv4::from_u32_host(as<u32>(a0)),
+                                              as<u16>(a1 & 0xFFFFu));
+        if (ur.is_err()) return sys_err_code(ur.error().code);
+        if (a2 != 0u) {
+            const Error be = kernel_net_stack().udp_set_recv_buffer_size(ur.value(), as<usize>(a2));
+            if (be.is_err()) {
+                keel::discard(kernel_net_stack().udp_close(ur.value()));
+                return sys_err_code(be.code);
+            }
+        }
+        HandleSlot slot{};
+        slot.kind = HandleKind::UdpSock;
+        slot.rights = kRightRead | kRightWrite;
+        slot.net_handle = ur.value();
+        const i64 hid = alloc_handle_slot(*p, slot);
+        if (hid < 0) keel::discard(kernel_net_stack().udp_close(ur.value()));
+        return hid;
+    }
+
+    case SyscallId::UdpSendTo: {
+        // a0 = udp_handle, a1 = dst_ipv4_host, a2 = dst_port, a3 = user_buf_va, a4 = len
+        if (a0 >= kMaxUserHandles) return sys_err_code(ErrorCode::InvalidArgument);
+        u64 nh = kInvalidNetHandle;
+        {
+            IrqSpinLockGuard lk(p->lock);
+            const HandleSlot& s = p->handles[as<usize>(a0)];
+            if (s.kind != HandleKind::UdpSock || (s.rights & kRightWrite) == 0u) {
+                return sys_err_code(ErrorCode::InvalidArgument);
+            }
+            nh = s.net_handle;
+        }
+        const usize len = as<usize>(a4);
+        if (len > 65507u) return sys_err_code(ErrorCode::InvalidArgument);
+        NetBounceLease lease(*p, len);
+        if (!lease.valid(len)) return sys_err_code(ErrorCode::OutOfRange);
+        if (len > 0u) {
+            const Error ce = copy_from_user(lease.ptr, a3, len);
+            if (ce.is_err()) return sys_err_code(ce.code);
+        }
+        const NetEndpoint dst{NetIpv4::from_u32_host(as<u32>(a1)), as<u16>(a2 & 0xFFFFu)};
+        const Error se = kernel_net_stack().udp_send_to(nh, dst, lease.as_ref());
+        return se.is_ok() ? as<i64>(len) : sys_err_code(se.code);
+    }
+
+    case SyscallId::UdpRecvFrom: {
+        // a0 = udp_handle, a1 = user_dst_va, a2 = cap, a3 = user_src_ep_va (optional), a4 = timeout_ms
+        if (a0 >= kMaxUserHandles) return sys_err_code(ErrorCode::InvalidArgument);
+        u64 nh = kInvalidNetHandle;
+        {
+            IrqSpinLockGuard lk(p->lock);
+            const HandleSlot& s = p->handles[as<usize>(a0)];
+            if (s.kind != HandleKind::UdpSock || (s.rights & kRightRead) == 0u) {
+                return sys_err_code(ErrorCode::InvalidArgument);
+            }
+            nh = s.net_handle;
+        }
+        const usize cap = keel::min<usize>(as<usize>(a2), 65507u);
+        NetBounceLease lease(*p, cap);
+        if (!lease.valid(cap)) return sys_err_code(ErrorCode::OutOfRange);
+        NetEndpoint src{};
+        auto rr = kernel_net_stack().udp_recv_from(nh, lease.as_mut_ref(), src, a4);
+        if (rr.is_err()) return sys_err_code(rr.error().code);
+        const usize got = rr.value();
+        if (got > 0u) {
+            const Error ce = copy_to_user(a1, lease.ptr, got);
+            if (ce.is_err()) return sys_err_code(ce.code);
+        }
+        if (a3 != 0u) {
+            const CmdeckSysEndpointV4 ep{src.ip.to_u32_host(), src.port, 0u};
+            const Error ce = copy_to_user(a3, &ep, sizeof(ep));
+            if (ce.is_err()) return sys_err_code(ce.code);
+        }
+        return as<i64>(got);
+    }
+
+    case SyscallId::SockSetOpt: {
+        // a0 = sock_handle, a1 = SysSockOpt, a2 = u64 value
+        if (a0 >= kMaxUserHandles) return sys_err_code(ErrorCode::InvalidArgument);
+        HandleKind hk = HandleKind::Empty;
+        u64 nh = kInvalidNetHandle;
+        {
+            IrqSpinLockGuard lk(p->lock);
+            HandleSlot& s = p->handles[as<usize>(a0)];
+            hk = s.kind;
+            nh = s.net_handle;
+            if (hk != HandleKind::UdpSock && hk != HandleKind::TcpConnSock && hk != HandleKind::TcpListenSock) {
+                return sys_err_code(ErrorCode::InvalidArgument);
+            }
+            if (as<u32>(a1) == to_underlying(SysSockOpt::IoTimeoutMs)) {
+                s.io_timeout_ms = a2;
+                return 0;
+            }
+        }
+        const auto opt = from_underlying<SysSockOpt>(as<u32>(a1));
+        Error oe = Error{ErrorCode::NotSupported, 0};
+        if (opt == SysSockOpt::RecvBufBytes) {
+            if (hk == HandleKind::UdpSock) {
+                oe = kernel_net_stack().udp_set_recv_buffer_size(nh, as<usize>(a2));
+            } else {
+                oe = kernel_net_stack().tcp_set_recv_buffer_size(nh, as<usize>(a2));
+            }
+        } else if (opt == SysSockOpt::SendBufBytes && (hk == HandleKind::TcpConnSock || hk == HandleKind::TcpListenSock)) {
+            oe = kernel_net_stack().tcp_set_send_buffer_size(nh, as<usize>(a2));
+        } else if (opt == SysSockOpt::TcpNoDelay && hk == HandleKind::TcpConnSock) {
+            oe = kernel_net_stack().tcp_set_nodelay(nh, a2 != 0u);
+        }
+        return oe.is_ok() ? 0 : sys_err_code(oe.code);
+    }
+
+    case SyscallId::Poll: {
+        // a0 = user_items_va (CmdeckSysPollItem*), a1 = count, a2 = timeout_ms
+        const usize count = as<usize>(a1);
+        if (count > 32u) return sys_err_code(ErrorCode::InvalidArgument);
+        if (count == 0u) return 0;
+        CmdeckSysPollItem uitems[32]{};
+        const Error ce = copy_from_user(uitems, a0, count * sizeof(CmdeckSysPollItem));
+        if (ce.is_err()) return sys_err_code(ce.code);
+        NetPollItem kitems[32]{};
+        {
+            IrqSpinLockGuard lk(p->lock);
+            for (usize i = 0u; i < count; ++i) {
+                kitems[i].requested = from_underlying<NetPollEvents>(uitems[i].requested);
+                kitems[i].revents = NetPollEvents::None;
+                const u64 uh = uitems[i].handle;
+                if (uh < kMaxUserHandles) {
+                    const HandleSlot& hs = p->handles[as<usize>(uh)];
+                    if (hs.kind == HandleKind::UdpSock || hs.kind == HandleKind::TcpConnSock ||
+                        hs.kind == HandleKind::TcpListenSock) {
+                        kitems[i].handle = hs.net_handle;
+                    }
+                }
+            }
+        }
+        auto pr = kernel_net_stack().poll(MutArrayRef<NetPollItem>(kitems, count), a2, &p->kill_requested);
+        if (pr.is_err()) return sys_err_code(pr.error().code);
+        for (usize i = 0u; i < count; ++i) {
+            uitems[i].revents = to_underlying(kitems[i].revents);
+        }
+        const Error we = copy_to_user(a0, uitems, count * sizeof(CmdeckSysPollItem));
+        return we.is_ok() ? as<i64>(pr.value()) : sys_err_code(we.code);
+    }
+
+    case SyscallId::NetSetMtu: {
+        const Error me = kernel_net_stack().set_mtu(as<u32>(a0));
+        return me.is_ok() ? 0 : sys_err_code(me.code);
+    }
+
+    case SyscallId::NetGetMtu:
+        return as<i64>(kernel_net_stack().mtu());
+
     case SyscallId::ProcSpawn:
     case SyscallId::ProcWait:
     case SyscallId::FsStat:
     case SyscallId::FsReadDir:
     case SyscallId::FsMkdir:
     case SyscallId::FsRename:
-    case SyscallId::Poll:
         return sys_err_code(ErrorCode::NotSupported);
     }
     return sys_err_code(ErrorCode::NotSupported);

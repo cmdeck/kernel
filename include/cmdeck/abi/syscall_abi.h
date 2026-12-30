@@ -33,7 +33,42 @@ enum class SyscallId : u32 {
     FsMkdir             = 23u,
     FsRename            = 24u,
     Poll                = 25u,
+    UdpOpen             = 26u,
+    UdpSendTo           = 27u,
+    UdpRecvFrom         = 28u,
+    TcpListen           = 29u,
+    TcpAccept           = 30u,
+    SockSetOpt          = 31u,
+    NetSetMtu           = 32u,
+    NetGetMtu           = 33u,
 };
+
+enum class SysSockOpt : u32 {
+    RecvBufBytes = 1u,
+    SendBufBytes = 2u,
+    TcpNoDelay   = 3u,
+    IoTimeoutMs  = 4u,
+};
+
+struct CmdeckSysEndpointV4 {
+    u32 ipv4_host;
+    u16 port;
+    u16 reserved;
+};
+static_assert(sizeof(CmdeckSysEndpointV4) == 8u, "CmdeckSysEndpointV4 must be 8 bytes");
+
+struct CmdeckSysPollItem {
+    u64 handle;
+    u16 requested;
+    u16 revents;
+    u32 reserved;
+};
+static_assert(sizeof(CmdeckSysPollItem) == 16u, "CmdeckSysPollItem must be 16 bytes");
+
+inline constexpr u16 kSysPollReadable = 1u << 0;
+inline constexpr u16 kSysPollWritable = 1u << 1;
+inline constexpr u16 kSysPollError    = 1u << 2;
+inline constexpr u16 kSysPollHangup   = 1u << 3;
 
 inline constexpr u32 kSysOpenRead   = 1u << 0;
 inline constexpr u32 kSysOpenWrite  = 1u << 1;

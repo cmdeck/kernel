@@ -3,6 +3,7 @@
 
 #include "keel/array.h"
 #include "cmdeck/kernel/net_stack.h"
+#include "cmdeck/kernel/sched.h"
 #include "keel/memory.h"
 #include "keel/static_array.h"
 #include "keel/sync.h"
@@ -10,9 +11,13 @@
 
 namespace cmdeck::detail {
 
-inline constexpr usize kMaxEthFrameBytes = 1536u;
-inline constexpr usize kMaxIpv4PacketBytes = 1500u;
+inline constexpr usize kMaxEthFrameBytes = kMaxJumboFrameBytes;   // 9238 B
+inline constexpr usize kMaxIpv4PacketBytes = kMaxJumboEthernetMtu; // 9216 B (single wire frame)
+inline constexpr usize kMaxIpv4TotalBytes = 65535u;                // Max reassembled/fragmented IPv4 packet
+inline constexpr usize kMaxIpv4PayloadBytes = 65515u;              // 65535 - 20
 inline constexpr usize kDefaultMss = 1460u;
+inline constexpr usize kMaxJumboMss = 8960u;                       // 9000 - 40 (or 9176 on MTU 9216)
+inline constexpr usize kMaxMssCap = 9176u;
 
 inline constexpr u16 kEtherTypeArp = 0x0806u;
 inline constexpr u16 kEtherTypeIpv4 = 0x0800u;
@@ -27,24 +32,34 @@ inline constexpr u8 kTcpRst = 0x04u;
 inline constexpr u8 kTcpPsh = 0x08u;
 inline constexpr u8 kTcpAck = 0x10u;
 
-inline constexpr usize kArpCacheSize = 16u;
-inline constexpr usize kArpPendingSize = 8u;
-inline constexpr usize kLoopbackQueueSize = 32u;
+inline constexpr usize kArpCacheSize = 32u;
+inline constexpr usize kArpPendingSize = 16u;
+inline constexpr usize kLoopbackQueueSize = 64u;
 inline constexpr usize kPingWaiterSize = 8u;
-inline constexpr usize kTxQueueSize = 128u;
+inline constexpr usize kTxQueueSize = 256u;
 inline constexpr usize kRxBatchSize = 128u;
+inline constexpr usize kMaxRxBatchesPerStep = 8u; // Up to 1024 frames drained per step_poll()
 inline constexpr u64 kArpCacheTtlMs = 120000ULL;
 inline constexpr u64 kTcpOrphanTimeoutMs = 5000ULL;
 
-inline constexpr usize kMaxUdpSockets = 16u;
-inline constexpr usize kUdpRxQueueSize = 16u;
-inline constexpr usize kMaxUdpPayload = 1472u;
+inline constexpr usize kIpv4ReasmSlots = 8u;
+inline constexpr usize kMaxIpv4ReasmIntervals = 64u;
+inline constexpr u64 kIpv4ReasmTimeoutMs = 15000ULL;
+
+inline constexpr usize kMaxUdpSockets = 32u;
+inline constexpr usize kMinUdpRecvBufBytes = 4096u;
+inline constexpr usize kDefaultUdpRecvBufBytes = 262144u;    // 256 KiB default per socket
+inline constexpr usize kMaxUdpRecvBufBytes = 67108864u;      // 64 MiB max (supports 25+ MiB FMC SO_RCVBUF)
+inline constexpr usize kMaxUdpPayload = 65507u;              // Full RFC 768 UDP over IPv4 payload
+inline constexpr usize kUdpRingRecordHdrBytes = 12u;         // {src_ip[4], src_port_be[2], rsv[2], len_be[4]}
 
 inline constexpr usize kMaxTcpListeners = 16u;
-inline constexpr usize kMaxTcpConns = 32u;
-inline constexpr usize kTcpBufBytes = 32768u;
-inline constexpr usize kMaxTcpOooSegs = 8u;
-inline constexpr usize kMaxTcpBacklog = 16u;
+inline constexpr usize kMaxTcpConns = 64u;
+inline constexpr usize kMinTcpBufBytes = 4096u;
+inline constexpr usize kDefaultTcpBufBytes = 65536u;         // 64 KiB default
+inline constexpr usize kMaxTcpBufBytes = 67108864u;          // 64 MiB max via RFC 7323 Window Scaling
+inline constexpr usize kMaxTcpOooSegs = 64u;
+inline constexpr usize kMaxTcpBacklog = 32u;
 
 inline constexpr usize kMaxWakePipes = 16u;
 
@@ -108,7 +123,30 @@ constexpr void w_be32(u8* p, u32 v) noexcept {
 [[nodiscard]] constexpr bool seq_gt(u32 a, u32 b) noexcept { return as<i32>(a - b) > 0; }
 [[nodiscard]] constexpr bool seq_ge(u32 a, u32 b) noexcept { return as<i32>(a - b) >= 0; }
 
-// RFC 1071 Internet checksum helpers.
+// Circular byte-ring read/write helpers shared by UDP ByteRing and TCP buffers.
+inline void ring_write_bytes(Array<u8>& buf, usize start_pos, ByteRef data) noexcept {
+    const usize cap = buf.size();
+    if (cap == 0u || data.empty()) return;
+    const usize pos = start_pos % cap;
+    const usize first = ((cap - pos) < data.size()) ? (cap - pos) : data.size();
+    mem_copy(buf.data() + pos, data.data(), first);
+    if (first < data.size()) {
+        mem_copy(buf.data(), data.data() + first, data.size() - first);
+    }
+}
+
+inline void ring_read_bytes(const Array<u8>& buf, usize start_pos, MutByteRef dst) noexcept {
+    const usize cap = buf.size();
+    if (cap == 0u || dst.empty()) return;
+    const usize pos = start_pos % cap;
+    const usize first = ((cap - pos) < dst.size()) ? (cap - pos) : dst.size();
+    mem_copy(dst.data(), buf.data() + pos, first);
+    if (first < dst.size()) {
+        mem_copy(dst.data() + first, buf.data(), dst.size() - first);
+    }
+}
+
+// Fast 64-bit folded RFC 1071 Internet checksum helpers.
 [[nodiscard]] u32 checksum_add(u32 sum, const u8* data, usize len) noexcept;
 [[nodiscard]] u16 checksum_finish(u32 sum) noexcept;
 [[nodiscard]] u16 ipv4_header_checksum(const u8* hdr, usize hdr_len) noexcept;
@@ -118,23 +156,18 @@ constexpr void w_be32(u8* p, u32 v) noexcept {
 [[nodiscard]] u64 net_now_ms() noexcept;
 [[nodiscard]] u32 net_random_u32() noexcept;
 
-struct TxFrame {
-    usize length = 0u;
-    StaticArray<u8, kMaxEthFrameBytes> bytes{};
-};
-
 struct NetStackState;
 
 // Zero-allocation wrapper that stages outgoing Ethernet frames inside NetStackState's
-// pre-allocated TX ring and flushes them strictly outside NetStackState::mu.
+// pre-allocated TX slab and flushes them strictly outside NetStackState::mu.
 struct TxFrameBatch {
     NetStackState* state = nullptr;
 
     explicit TxFrameBatch(NetStackState& st) noexcept : state(&st) {}
 
-    void push(ByteRef raw) noexcept;
-    void flush() noexcept;
-    void flush_to(NetDevice&) noexcept { flush(); }
+    bool push(ByteRef raw) noexcept;
+    [[nodiscard]] usize flush(Error* out_first_err = nullptr) noexcept;
+    void flush_to(NetDevice&) noexcept { keel::discard(flush()); }
 };
 
 struct ArpEntry {
@@ -151,12 +184,25 @@ struct ArpPendingSlot {
     u64 last_tx_ms = 0u;
     u32 retries = 0u;
     usize ip_len = 0u;
-    StaticArray<u8, kMaxIpv4PacketBytes> ip_pkt{};
 };
 
-struct LoopbackPacket {
-    usize length = 0u;
-    StaticArray<u8, kMaxIpv4PacketBytes> bytes{};
+struct Ipv4FragInterval {
+    bool active = false;
+    u32 start = 0u;
+    u32 end = 0u;
+};
+
+struct Ipv4ReasmSlot {
+    bool active = false;
+    bool got_last_frag = false;
+    NetIpv4 src{};
+    NetIpv4 dst{};
+    u8 proto = 0u;
+    u16 ip_id = 0u;
+    u64 created_ms = 0u;
+    u32 total_payload_len = 0u;
+    StaticArray<Ipv4FragInterval, kMaxIpv4ReasmIntervals> intervals{};
+    Array<u8> buf{};
 };
 
 struct PingWaiter {
@@ -168,21 +214,19 @@ struct PingWaiter {
     u64 rtt_us = 0u;
 };
 
-struct UdpDatagram {
-    NetEndpoint src{};
-    usize length = 0u;
-    StaticArray<u8, kMaxUdpPayload> data{};
-};
-
 struct UdpSocketSlot {
     bool active = false;
     u16 gen = 1u;
     NetIpv4 local_ip{};
     u16 local_port = 0u;
-    usize head = 0u;
-    usize tail = 0u;
-    usize count = 0u;
-    Array<UdpDatagram> rx_queue{};
+    usize rx_read_pos = 0u;
+    usize rx_write_pos = 0u;
+    usize rx_used_bytes = 0u;
+    usize rx_datagram_count = 0u;
+    u64 stat_rx_datagrams = 0u;
+    u64 stat_rx_bytes = 0u;
+    u64 stat_rx_dropped_full = 0u;
+    Array<u8> rx_ring{};
 };
 
 enum class TcpState : u8 {
@@ -210,6 +254,8 @@ struct TcpListenerSlot {
     NetIpv4 bind_ip{};
     u16 bind_port = 0u;
     u32 backlog = kMaxTcpBacklog;
+    usize default_rx_buf_bytes = kDefaultTcpBufBytes;
+    usize default_tx_buf_bytes = kDefaultTcpBufBytes;
     usize accept_head = 0u;
     usize accept_tail = 0u;
     usize accept_count = 0u;
@@ -228,13 +274,17 @@ struct TcpConnSlot {
     NetEndpoint local{};
     NetEndpoint remote{};
 
-    // Sequence & flag state
+    // Sequence, window scaling (RFC 7323) & MSS state
     u32 iss = 0u;
     u32 irs = 0u;
     u32 snd_una_data = 0u; // first unacked data byte relative to iss+1
     u32 snd_nxt_data = 0u; // next data byte to send relative to iss+1
-    u32 peer_wnd = 32768u;
+    u32 peer_wnd = 65535u;
+    u16 local_mss = as<u16>(kDefaultMss);
     u16 peer_mss = as<u16>(kDefaultMss);
+    u8 rcv_wnd_shift = 0u;
+    u8 snd_wnd_shift = 0u;
+    bool wsopt_enabled = false;
 
     bool syn_sent = false;
     bool syn_acked = false;
@@ -249,7 +299,7 @@ struct TcpConnSlot {
 
     u32 rcv_nxt = 0u; // next expected peer seq
 
-    // Circular RX/TX buffers
+    // Circular RX/TX buffers (dynamically sized up to 64 MiB)
     Array<u8> rx_buf{};
     usize rx_read_pos = 0u;
     usize rx_write_pos = 0u; // corresponds to rcv_nxt
@@ -292,15 +342,22 @@ struct NetStackState {
     MacAddr mac{};
     NetInterfaceConfig cfg{};
 
-    // Lock hierarchy:
-    //   - `mu` is ALWAYS a leaf lock.
-    //   - `rx_poll_mu` serializes dev->poll_rx() + rx_scratch processing (acquires `mu` inside).
-    //   - `tx_flush_mu` serializes popping from tx_queue + dev->send_frame() (acquires `mu` briefly per frame).
+    // Strict acyclic lock hierarchy:
+    //   - `mu` is ALWAYS a leaf lock (NEVER invokes `dev->*` while held!).
+    //   - `rx_poll_mu` serializes `dev->poll_rx_meta()` (`dev->m_rx_mu` -> `mu` leaf).
+    //   - `tx_flush_mu` serializes popping from `tx_queue` (`mu` briefly) + `dev->send_frame()`.
     //   - `rx_poll_mu` and `tx_flush_mu` are NEVER nested.
     mutable Mutex mu{};
     Mutex rx_poll_mu{};
     Mutex tx_flush_mu{};
     CondVar event_cv{};
+
+    // NAPI / MSI-X wakeup primitives (WaitQueue is ISR-safe on bare metal; CondVar on host).
+    Atomic<u32> irq_seq{0u};
+    WaitQueue irq_wq{};
+    Mutex irq_mu{};
+    CondVar irq_cv{};
+    Atomic<u8> polling_mode{to_underlying(NetPollingMode::Adaptive)};
 
     Atomic<bool> worker_stop{false};
     Atomic<bool> worker_running{false};
@@ -311,18 +368,33 @@ struct NetStackState {
     u16 ping_id_seq = 0x4B45u;
     bool last_link_up = true;
 
+    NetStackStats stats{};
+
     StaticArray<ArpEntry, kArpCacheSize> arp_cache{};
     Array<ArpPendingSlot> arp_pending{};
-    Array<LoopbackPacket> loopback_queue{};
+    Array<u8> arp_pending_slab{};
+    Array<u8> loopback_slab{};
+    Array<u16> loopback_lens{};
     usize lo_head = 0u;
     usize lo_tail = 0u;
     usize lo_count = 0u;
-    Array<TxFrame> rx_scratch{};
-    usize rx_scratch_count = 0u;
-    Array<TxFrame> tx_queue{};
+
+    Array<u8> tx_queue_slab{};
+    Array<u16> tx_queue_lens{};
     usize tx_head = 0u;
     usize tx_tail = 0u;
     usize tx_count = 0u;
+
+    // Pre-allocated scratch buffers so NO function in NetStack ever puts >256B on the thread stack!
+    Array<u8> eth_tx_scratch{};    // kMaxEthFrameBytes (protected by mu)
+    Array<u8> ip_tx_scratch{};     // kMaxEthFrameBytes (protected by mu)
+    Array<u8> l4_tx_scratch{};     // kMaxIpv4TotalBytes (protected by mu)
+    Array<u8> tcp_chunk_scratch{}; // kMaxMssCap (protected by mu)
+    Array<u8> icmp_scratch{};      // kMaxIpv4PacketBytes (protected by mu)
+    Array<u8> lo_drain_scratch{};  // kMaxIpv4PacketBytes (protected by mu)
+    Array<u8> tx_flush_scratch{};  // kMaxEthFrameBytes (protected by tx_flush_mu)
+
+    Array<Ipv4ReasmSlot> ipv4_reasm{};
     StaticArray<PingWaiter, kPingWaiterSize> ping_waiters{};
 
     Array<UdpSocketSlot> udp_sockets{};
@@ -333,23 +405,48 @@ struct NetStackState {
     explicit NetStackState(Allocator* a) noexcept
         : alloc(a),
           arp_pending(a),
-          loopback_queue(a),
-          rx_scratch(a),
-          tx_queue(a),
+          arp_pending_slab(a),
+          loopback_slab(a),
+          loopback_lens(a),
+          tx_queue_slab(a),
+          tx_queue_lens(a),
+          eth_tx_scratch(a),
+          ip_tx_scratch(a),
+          l4_tx_scratch(a),
+          tcp_chunk_scratch(a),
+          icmp_scratch(a),
+          lo_drain_scratch(a),
+          tx_flush_scratch(a),
+          ipv4_reasm(a),
           udp_sockets(a),
           tcp_listeners(a),
           tcp_conns(a) {
         arp_pending.resize(kArpPendingSize);
-        loopback_queue.resize(kLoopbackQueueSize);
-        rx_scratch.resize(kRxBatchSize);
-        tx_queue.resize(kTxQueueSize);
+        arp_pending_slab.resize(kArpPendingSize * kMaxIpv4PacketBytes, u8{0});
+        loopback_slab.resize(kLoopbackQueueSize * kMaxIpv4PacketBytes, u8{0});
+        loopback_lens.resize(kLoopbackQueueSize, u16{0});
+        tx_queue_slab.resize(kTxQueueSize * kMaxEthFrameBytes, u8{0});
+        tx_queue_lens.resize(kTxQueueSize, u16{0});
+        eth_tx_scratch.resize(kMaxEthFrameBytes, u8{0});
+        ip_tx_scratch.resize(kMaxEthFrameBytes, u8{0});
+        l4_tx_scratch.resize(kMaxIpv4TotalBytes, u8{0});
+        tcp_chunk_scratch.resize(kMaxMssCap, u8{0});
+        icmp_scratch.resize(kMaxIpv4PacketBytes, u8{0});
+        lo_drain_scratch.resize(kMaxIpv4PacketBytes, u8{0});
+        tx_flush_scratch.resize(kMaxEthFrameBytes, u8{0});
+        ipv4_reasm.resize(kIpv4ReasmSlots);
         udp_sockets.resize(kMaxUdpSockets);
         tcp_listeners.resize(kMaxTcpListeners);
         tcp_conns.resize(kMaxTcpConns);
     }
 
-    void enqueue_tx_locked(ByteRef raw) noexcept;
-    void flush_tx() noexcept;
+    static void on_nic_rx_irq(void* ctx) noexcept;
+
+    [[nodiscard]] usize effective_mtu_locked() const noexcept;
+    [[nodiscard]] u16 local_tcp_mss_locked() const noexcept;
+
+    [[nodiscard]] bool enqueue_tx_locked(ByteRef raw) noexcept;
+    [[nodiscard]] usize flush_tx(Error* out_first_err = nullptr) noexcept;
     void clear_arp_locked() noexcept;
 
     [[nodiscard]] u16 alloc_ephemeral_port_locked() noexcept;
@@ -357,29 +454,38 @@ struct NetStackState {
     [[nodiscard]] bool is_local_or_loopback_locked(NetIpv4 dst) const noexcept;
     [[nodiscard]] NetIpv4 resolve_next_hop_locked(NetIpv4 dst) const noexcept;
 
-    void arp_learn_locked(NetIpv4 ip, const MacAddr& mac, u64 now_ms, TxFrameBatch& tx) noexcept;
+    void arp_learn_locked(NetIpv4 ip, const MacAddr& learned_mac, u64 now_ms, TxFrameBatch& tx) noexcept;
     void emit_arp_frame_locked(u16 oper, const MacAddr& target_mac, NetIpv4 target_ip,
                                NetIpv4 sender_ip, TxFrameBatch& tx) noexcept;
-    void send_ipv4_locked(NetIpv4 src, NetIpv4 dst, u8 proto, ByteRef payload, TxFrameBatch& tx) noexcept;
+    [[nodiscard]] Error emit_single_ipv4_packet_locked(NetIpv4 src, NetIpv4 dst, u8 proto, u16 pkt_id,
+                                                       u16 flags_frag, ByteRef payload_chunk, TxFrameBatch& tx) noexcept;
+    [[nodiscard]] Error send_ipv4_locked(NetIpv4 src, NetIpv4 dst, u8 proto, ByteRef payload, TxFrameBatch& tx) noexcept;
 
-    void handle_eth_frame_locked(ByteRef frame, TxFrameBatch& tx) noexcept;
+    void handle_eth_frame_locked(const NetRxFrame& rf, TxFrameBatch& tx) noexcept;
     void handle_arp_locked(ByteRef arp, TxFrameBatch& tx) noexcept;
-    void handle_ipv4_locked(ByteRef pkt, TxFrameBatch& tx) noexcept;
+    void handle_ipv4_locked(ByteRef pkt, bool l3_csum_ok, bool l4_csum_ok, TxFrameBatch& tx) noexcept;
+    void dispatch_ipv4_l4_locked(NetIpv4 src, NetIpv4 dst, u8 proto, ByteRef l4,
+                                 bool l4_csum_ok, TxFrameBatch& tx) noexcept;
+    void reassemble_ipv4_locked(NetIpv4 src, NetIpv4 dst, u8 proto, u16 ip_id,
+                                usize frag_off, bool more_frags, ByteRef chunk, TxFrameBatch& tx) noexcept;
     void handle_icmp_locked(NetIpv4 src, NetIpv4 dst, ByteRef icmp, TxFrameBatch& tx) noexcept;
-    void handle_udp_locked(NetIpv4 src, NetIpv4 dst, ByteRef udp, TxFrameBatch& tx) noexcept;
-    void handle_tcp_locked(NetIpv4 src, NetIpv4 dst, ByteRef seg, TxFrameBatch& tx) noexcept;
+    void handle_udp_locked(NetIpv4 src, NetIpv4 dst, ByteRef udp, bool l4_csum_ok, TxFrameBatch& tx) noexcept;
+    void handle_tcp_locked(NetIpv4 src, NetIpv4 dst, ByteRef seg, bool l4_csum_ok, TxFrameBatch& tx) noexcept;
 
-    void drain_loopback_locked(TxFrameBatch& tx) noexcept;
+    [[nodiscard]] usize drain_loopback_locked(TxFrameBatch& tx) noexcept;
     void run_timers_locked(u64 now_ms, TxFrameBatch& tx) noexcept;
 
     // TCP helpers (implemented in tcp.cpp)
-    [[nodiscard]] usize alloc_tcp_conn_locked() noexcept;
+    [[nodiscard]] usize alloc_tcp_conn_locked(usize rx_cap = kDefaultTcpBufBytes,
+                                              usize tx_cap = kDefaultTcpBufBytes) noexcept;
     void release_tcp_conn_locked(TcpConnSlot& c) noexcept;
     [[nodiscard]] u32 tcp_rcv_wnd_locked(const TcpConnSlot& c) const noexcept;
+    void tcp_on_pmtud_locked(NetIpv4 peer_ip, u16 local_port, u16 peer_port,
+                             u16 next_hop_mtu, TxFrameBatch& tx) noexcept;
     void tcp_send_raw_locked(NetEndpoint src, NetEndpoint dst, u32 seq, u32 ack,
                              u8 flags, u16 wnd, bool with_mss, TxFrameBatch& tx) noexcept;
     void tcp_send_seg_locked(TcpConnSlot& c, u32 seq, u8 flags, ByteRef payload,
-                             bool with_mss, TxFrameBatch& tx) noexcept;
+                             bool with_syn_opts, TxFrameBatch& tx) noexcept;
     void tcp_flush_tx_locked(TcpConnSlot& c, u64 now_ms, TxFrameBatch& tx) noexcept;
     void tcp_retransmit_one_locked(TcpConnSlot& c, u64 now_ms, TxFrameBatch& tx) noexcept;
     void tcp_run_timers_locked(u64 now_ms, TxFrameBatch& tx) noexcept;

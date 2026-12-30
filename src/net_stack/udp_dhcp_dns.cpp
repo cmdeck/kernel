@@ -7,20 +7,24 @@ namespace detail {
 
 NetPollEvents NetStackState::udp_events_locked(const UdpSocketSlot& u) const noexcept {
     NetPollEvents ev = NetPollEvents::Writable;
-    if (u.count > 0u) {
+    if (u.rx_datagram_count > 0u) {
         ev |= NetPollEvents::Readable;
     }
     return ev;
 }
 
-void NetStackState::handle_udp_locked(NetIpv4 src, NetIpv4 dst, ByteRef udp, TxFrameBatch&) noexcept {
+void NetStackState::handle_udp_locked(NetIpv4 src,
+                                      NetIpv4 dst,
+                                      ByteRef udp,
+                                      bool l4_csum_ok,
+                                      TxFrameBatch&) noexcept {
     if (udp.size() < 8u) return;
     const u16 src_port = r_be16(udp.data() + 0u);
     const u16 dst_port = r_be16(udp.data() + 2u);
     const usize udp_len = as<usize>(r_be16(udp.data() + 4u));
     if (udp_len < 8u || udp_len > udp.size()) return;
     const u16 rx_csum = r_be16(udp.data() + 6u);
-    if (rx_csum != 0u) {
+    if (rx_csum != 0u && !l4_csum_ok) {
         if (l4_ipv4_checksum(src, dst, kIpProtoUdp, udp.data(), udp_len) != 0u) {
             return;
         }
@@ -30,7 +34,7 @@ void NetStackState::handle_udp_locked(NetIpv4 src, NetIpv4 dst, ByteRef udp, TxF
     if (payload_len > kMaxUdpPayload) return;
     const u8* payload = udp.data() + 8u;
 
-    // Match exact (dst_ip, dst_port) first, then wildcard (0.0.0.0, dst_port).
+    // Match exact (dst_ip, dst_port) first, then wildcard (0.0.0.0, dst_port) — covers broadcast & multicast too.
     usize hit = udp_sockets.size();
     for (usize i = 0u; i < udp_sockets.size(); ++i) {
         const UdpSocketSlot& u = udp_sockets[i];
@@ -46,15 +50,32 @@ void NetStackState::handle_udp_locked(NetIpv4 src, NetIpv4 dst, ByteRef udp, TxF
     if (hit == udp_sockets.size()) return;
 
     UdpSocketSlot& u = udp_sockets[hit];
-    if (u.count >= u.rx_queue.size()) return; // Drop on full socket queue.
-    UdpDatagram& dg = u.rx_queue[u.tail];
-    dg.src = NetEndpoint{src, src_port};
-    dg.length = payload_len;
-    if (payload_len > 0u) {
-        mem_copy(dg.data.data(), payload, payload_len);
+    const usize cap = u.rx_ring.size();
+    const usize rec_bytes = kUdpRingRecordHdrBytes + payload_len;
+    if (cap == 0u || u.rx_used_bytes + rec_bytes > cap) {
+        ++u.stat_rx_dropped_full;
+        return;
     }
-    u.tail = (u.tail + 1u) % u.rx_queue.size();
-    ++u.count;
+
+    // Write 12-byte record header + payload directly into socket ByteRing (Single-Copy from DMA slot!).
+    u8 hdr[kUdpRingRecordHdrBytes]{};
+    hdr[0] = src.octets[0];
+    hdr[1] = src.octets[1];
+    hdr[2] = src.octets[2];
+    hdr[3] = src.octets[3];
+    w_be16(hdr + 4u, src_port);
+    w_be16(hdr + 6u, 0u);
+    w_be32(hdr + 8u, as<u32>(payload_len));
+
+    ring_write_bytes(u.rx_ring, u.rx_write_pos, ByteRef(hdr, sizeof(hdr)));
+    if (payload_len > 0u) {
+        ring_write_bytes(u.rx_ring, (u.rx_write_pos + sizeof(hdr)) % cap, ByteRef(payload, payload_len));
+    }
+    u.rx_write_pos = (u.rx_write_pos + rec_bytes) % cap;
+    u.rx_used_bytes += rec_bytes;
+    ++u.rx_datagram_count;
+    ++u.stat_rx_datagrams;
+    u.stat_rx_bytes += as<u64>(payload_len);
     event_cv.notify_all();
 }
 
@@ -77,7 +98,7 @@ struct DhcpParsed {
 [[nodiscard]] bool parse_dhcp_packet(ByteRef pkt, u32 expected_xid, const MacAddr& our_mac, DhcpParsed& out) noexcept {
     out = DhcpParsed{};
     if (pkt.size() < kDhcpFixedLen) return false;
-    if (pkt[0] != 2u || pkt[1] != 1u || pkt[2] != 6u) return false; // BOOTREPLY, Ethernet, hlen=6
+    if (pkt[0] != 2u || pkt[1] != 1u || pkt[2] != 6u) return false;
     if (r_be32(pkt.data() + 4u) != expected_xid) return false;
     if (mem_cmp(pkt.data() + 28u, our_mac.data(), 6u) != 0) return false;
     if (r_be32(pkt.data() + 236u) != kDhcpMagicCookie) return false;
@@ -87,8 +108,8 @@ struct DhcpParsed {
     usize pos = kDhcpFixedLen;
     while (pos < pkt.size()) {
         const u8 opt = pkt[pos++];
-        if (opt == 0u) continue;    // Pad
-        if (opt == 255u) break;     // End
+        if (opt == 0u) continue;
+        if (opt == 255u) break;
         if (pos >= pkt.size()) break;
         const usize len = as<usize>(pkt[pos++]);
         if (len > pkt.size() - pos) break;
@@ -114,19 +135,18 @@ struct DhcpParsed {
                                       u8 msg_type, NetIpv4 req_ip, NetIpv4 server_id, bool has_server_id) noexcept {
     if (cap < 300u) return 0u;
     mem_zero(buf, 300u);
-    buf[0] = 1u; // BOOTREQUEST
-    buf[1] = 1u; // Ethernet
-    buf[2] = 6u; // Hardware len
+    buf[0] = 1u;
+    buf[1] = 1u;
+    buf[2] = 6u;
     buf[3] = 0u;
     w_be32(buf + 4u, xid);
-    w_be16(buf + 10u, 0x8000u); // Broadcast flag
+    w_be16(buf + 10u, 0x8000u);
     mem_copy(buf + 28u, our_mac.data(), 6u);
     w_be32(buf + 236u, kDhcpMagicCookie);
 
     usize pos = 240u;
     buf[pos++] = 53u; buf[pos++] = 1u; buf[pos++] = msg_type;
     if (msg_type == 3u) {
-        // Requested IP Address (option 50)
         buf[pos++] = 50u; buf[pos++] = 4u;
         mem_copy(buf + pos, req_ip.octets.data(), 4u);
         pos += 4u;
@@ -136,13 +156,11 @@ struct DhcpParsed {
             pos += 4u;
         }
     }
-    // Parameter Request List: Subnet Mask (1), Router (3), DNS (6)
     buf[pos++] = 55u; buf[pos++] = 3u; buf[pos++] = 1u; buf[pos++] = 3u; buf[pos++] = 6u;
-    buf[pos] = 255u; // End
+    buf[pos] = 255u;
     return 300u;
 }
 
-// Skips a DNS domain name with RFC 1035 compression pointer loop protection (max 16 hops).
 [[nodiscard]] bool dns_skip_name(ByteRef pkt, usize& pos) noexcept {
     if (pos >= pkt.size()) return false;
     usize cur = pos;
@@ -171,7 +189,7 @@ struct DhcpParsed {
         if (cur + 1u + as<usize>(len) > pkt.size()) return false;
         cur += 1u + as<usize>(len);
     }
-    return false; // Compression loop exceeded max hops
+    return false;
 }
 
 [[nodiscard]] usize encode_dns_query(StringRef hostname, u16 txid, u8* out, usize cap) noexcept {
@@ -182,8 +200,8 @@ struct DhcpParsed {
     }
     mem_zero(out, 12u);
     w_be16(out + 0u, txid);
-    w_be16(out + 2u, 0x0100u); // RD = 1
-    w_be16(out + 4u, 1u);      // QDCOUNT = 1
+    w_be16(out + 2u, 0x0100u);
+    w_be16(out + 4u, 1u);
 
     usize pos = 12u;
     usize i = 0u;
@@ -199,13 +217,13 @@ struct DhcpParsed {
         mem_copy(out + pos, hostname.data() + start, label_len);
         pos += label_len;
         if (i < hostname.size()) {
-            ++i; // Skip single separating dot.
+            ++i;
             if (i == hostname.size()) return 0u;
         }
     }
     out[pos++] = 0u;
-    w_be16(out + pos, 1u); pos += 2u; // QTYPE = A
-    w_be16(out + pos, 1u); pos += 2u; // QCLASS = IN
+    w_be16(out + pos, 1u); pos += 2u;
+    w_be16(out + pos, 1u); pos += 2u;
     return pos;
 }
 
@@ -214,7 +232,7 @@ struct DhcpParsed {
 } // namespace detail
 
 // ============================================================================
-// UDP Public API
+// UDP Public API (ByteRing SO_RCVBUF up to 64 MiB + datagrams up to 65507 B)
 // ============================================================================
 
 Result<u64> NetStack::udp_open(NetIpv4 bind_ip, u16 bind_port) noexcept {
@@ -243,17 +261,86 @@ Result<u64> NetStack::udp_open(NetIpv4 bind_ip, u16 bind_port) noexcept {
             if (u.gen == 0u) u.gen = 1u;
             u.local_ip = bind_ip;
             u.local_port = port;
-            u.head = 0u;
-            u.tail = 0u;
-            u.count = 0u;
-            if (u.rx_queue.empty()) {
-                u.rx_queue = Array<detail::UdpDatagram>(s.alloc);
-                u.rx_queue.resize(detail::kUdpRxQueueSize);
+            u.rx_read_pos = 0u;
+            u.rx_write_pos = 0u;
+            u.rx_used_bytes = 0u;
+            u.rx_datagram_count = 0u;
+            u.stat_rx_datagrams = 0u;
+            u.stat_rx_bytes = 0u;
+            u.stat_rx_dropped_full = 0u;
+            if (u.rx_ring.size() != detail::kDefaultUdpRecvBufBytes) {
+                u.rx_ring = Array<u8>(s.alloc);
+                u.rx_ring.resize(detail::kDefaultUdpRecvBufBytes, u8{0});
+                if (u.rx_ring.size() != detail::kDefaultUdpRecvBufBytes) {
+                    u.active = false;
+                    return Error{ErrorCode::OutOfRange, 0};
+                }
             }
             return detail::make_handle(detail::HandleKind::Udp, u.gen, as<u32>(i));
         }
     }
     return Error{ErrorCode::OutOfRange, 0};
+}
+
+Error NetStack::udp_set_recv_buffer_size(u64 handle, usize bytes) noexcept {
+    if (!m_state || detail::handle_kind(handle) != detail::HandleKind::Udp) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (bytes < detail::kMinUdpRecvBufBytes || bytes > detail::kMaxUdpRecvBufBytes) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    detail::NetStackState& s = *m_state;
+    LockGuard<Mutex> lk(s.mu);
+    const usize idx = detail::handle_index(handle);
+    if (idx >= s.udp_sockets.size()) return Error{ErrorCode::InvalidArgument, 0};
+    detail::UdpSocketSlot& u = s.udp_sockets[idx];
+    if (!u.active || u.gen != detail::handle_gen(handle)) return Error{ErrorCode::InvalidArgument, 0};
+    if (bytes < u.rx_used_bytes) return Error{ErrorCode::InvalidArgument, 0};
+    if (bytes == u.rx_ring.size()) return Error::ok();
+
+    Array<u8> next_ring(s.alloc);
+    next_ring.resize(bytes, u8{0});
+    if (next_ring.size() != bytes) {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
+    if (u.rx_used_bytes > 0u) {
+        detail::ring_read_bytes(u.rx_ring, u.rx_read_pos, MutByteRef(next_ring.data(), u.rx_used_bytes));
+    }
+    u.rx_ring = keel::move(next_ring);
+    u.rx_read_pos = 0u;
+    u.rx_write_pos = u.rx_used_bytes % bytes;
+    return Error::ok();
+}
+
+Result<usize> NetStack::udp_recv_buffer_size(u64 handle) const noexcept {
+    if (!m_state || detail::handle_kind(handle) != detail::HandleKind::Udp) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    LockGuard<Mutex> lk(m_state->mu);
+    const usize idx = detail::handle_index(handle);
+    if (idx >= m_state->udp_sockets.size()) return Error{ErrorCode::InvalidArgument, 0};
+    const detail::UdpSocketSlot& u = m_state->udp_sockets[idx];
+    if (!u.active || u.gen != detail::handle_gen(handle)) return Error{ErrorCode::InvalidArgument, 0};
+    return u.rx_ring.size();
+}
+
+Result<UdpSocketStats> NetStack::udp_stats(u64 handle) const noexcept {
+    if (!m_state || detail::handle_kind(handle) != detail::HandleKind::Udp) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    LockGuard<Mutex> lk(m_state->mu);
+    const usize idx = detail::handle_index(handle);
+    if (idx >= m_state->udp_sockets.size()) return Error{ErrorCode::InvalidArgument, 0};
+    const detail::UdpSocketSlot& u = m_state->udp_sockets[idx];
+    if (!u.active || u.gen != detail::handle_gen(handle)) return Error{ErrorCode::InvalidArgument, 0};
+    UdpSocketStats out{};
+    out.rx_datagrams = u.stat_rx_datagrams;
+    out.rx_bytes = u.stat_rx_bytes;
+    out.rx_dropped_full = u.stat_rx_dropped_full;
+    out.queued_datagrams = u.rx_datagram_count;
+    out.queued_bytes = u.rx_used_bytes;
+    out.capacity_bytes = u.rx_ring.size();
+    return out;
 }
 
 Error NetStack::udp_send_to(u64 handle, NetEndpoint dst, ByteRef payload) noexcept {
@@ -263,29 +350,41 @@ Error NetStack::udp_send_to(u64 handle, NetEndpoint dst, ByteRef payload) noexce
 
     detail::NetStackState& s = *m_state;
     detail::TxFrameBatch tx(s);
-    {
-        LockGuard<Mutex> lk(s.mu);
-        const usize idx = detail::handle_index(handle);
-        if (idx >= s.udp_sockets.size()) return Error{ErrorCode::InvalidArgument, 0};
-        const detail::UdpSocketSlot& u = s.udp_sockets[idx];
-        if (!u.active || u.gen != detail::handle_gen(handle)) return Error{ErrorCode::InvalidArgument, 0};
+    for (u32 attempt = 0u; attempt < 2u; ++attempt) {
+        Error se = Error::ok();
+        {
+            LockGuard<Mutex> lk(s.mu);
+            const usize idx = detail::handle_index(handle);
+            if (idx >= s.udp_sockets.size()) return Error{ErrorCode::InvalidArgument, 0};
+            const detail::UdpSocketSlot& u = s.udp_sockets[idx];
+            if (!u.active || u.gen != detail::handle_gen(handle)) return Error{ErrorCode::InvalidArgument, 0};
 
-        const NetIpv4 src_ip = u.local_ip.is_unspecified() ? s.pick_source_ip_locked(dst.ip) : u.local_ip;
-        u8 seg[8u + detail::kMaxUdpPayload]{};
-        const usize seg_len = 8u + payload.size();
-        detail::w_be16(seg + 0u, u.local_port);
-        detail::w_be16(seg + 2u, dst.port);
-        detail::w_be16(seg + 4u, as<u16>(seg_len));
-        detail::w_be16(seg + 6u, 0u);
-        if (!payload.empty()) {
-            mem_copy(seg + 8u, payload.data(), payload.size());
+            const usize seg_len = 8u + payload.size();
+            if (seg_len > s.l4_tx_scratch.size()) return Error{ErrorCode::InvalidArgument, 0};
+            u8* seg = s.l4_tx_scratch.data();
+
+            const NetIpv4 src_ip = u.local_ip.is_unspecified() ? s.pick_source_ip_locked(dst.ip) : u.local_ip;
+            detail::w_be16(seg + 0u, u.local_port);
+            detail::w_be16(seg + 2u, dst.port);
+            detail::w_be16(seg + 4u, as<u16>(seg_len));
+            detail::w_be16(seg + 6u, 0u);
+            if (!payload.empty()) {
+                mem_copy(seg + 8u, payload.data(), payload.size());
+            }
+            const u16 csum = detail::l4_ipv4_checksum(src_ip, dst.ip, detail::kIpProtoUdp, seg, seg_len);
+            detail::w_be16(seg + 6u, (csum == 0u) ? 0xFFFFu : csum);
+            se = s.send_ipv4_locked(src_ip, dst.ip, detail::kIpProtoUdp, ByteRef(seg, seg_len), tx);
         }
-        const u16 csum = detail::l4_ipv4_checksum(src_ip, dst.ip, detail::kIpProtoUdp, seg, seg_len);
-        detail::w_be16(seg + 6u, (csum == 0u) ? 0xFFFFu : csum);
-        s.send_ipv4_locked(src_ip, dst.ip, detail::kIpProtoUdp, ByteRef(seg, seg_len), tx);
+        Error flush_err = Error::ok();
+        keel::discard(tx.flush(&flush_err));
+        if (se.is_ok()) {
+            return flush_err;
+        }
+        if (se.code != ErrorCode::WouldBlock || attempt == 1u) {
+            return se;
+        }
     }
-    tx.flush_to(*s.dev);
-    return Error::ok();
+    return Error{ErrorCode::WouldBlock, 0};
 }
 
 Result<usize> NetStack::udp_recv_from(u64 handle,
@@ -300,35 +399,58 @@ Result<usize> NetStack::udp_recv_from(u64 handle,
     const bool infinite = (timeout_ms == kNetInfiniteTimeoutMs);
     const u64 deadline_ms = infinite ? Limits<u64>::kMax : (start_ms + timeout_ms);
 
+    bool polled_empty = false;
     for (;;) {
-        step();
-        UniqueLock<Mutex> lk(s.mu);
-        const usize idx = detail::handle_index(handle);
-        if (idx >= s.udp_sockets.size()) return Error{ErrorCode::InvalidArgument, 0};
-        detail::UdpSocketSlot& u = s.udp_sockets[idx];
-        if (!u.active || u.gen != detail::handle_gen(handle)) return Error{ErrorCode::InvalidArgument, 0};
+        {
+            UniqueLock<Mutex> lk(s.mu);
+            const usize idx = detail::handle_index(handle);
+            if (idx >= s.udp_sockets.size()) return Error{ErrorCode::InvalidArgument, 0};
+            detail::UdpSocketSlot& u = s.udp_sockets[idx];
+            if (!u.active || u.gen != detail::handle_gen(handle)) return Error{ErrorCode::InvalidArgument, 0};
 
-        if (u.count > 0u) {
-            const detail::UdpDatagram& dg = u.rx_queue[u.head];
-            out_src = dg.src;
-            const usize copy_len = (dg.length < dst.size()) ? dg.length : dst.size();
-            if (copy_len > 0u) {
-                mem_copy(dst.data(), dg.data.data(), copy_len);
+            // Fast-path: pop queued datagram directly from socket ByteRing with ZERO contention on rx_poll_mu!
+            if (u.rx_datagram_count > 0u && u.rx_used_bytes >= detail::kUdpRingRecordHdrBytes) {
+                const usize cap = u.rx_ring.size();
+                u8 hdr[detail::kUdpRingRecordHdrBytes]{};
+                detail::ring_read_bytes(u.rx_ring, u.rx_read_pos, MutByteRef(hdr, sizeof(hdr)));
+                out_src = NetEndpoint{
+                    NetIpv4(hdr[0], hdr[1], hdr[2], hdr[3]),
+                    detail::r_be16(hdr + 4u),
+                };
+                const usize dg_len = as<usize>(detail::r_be32(hdr + 8u));
+                const usize rec_bytes = detail::kUdpRingRecordHdrBytes + dg_len;
+                const usize copy_len = (dg_len < dst.size()) ? dg_len : dst.size();
+                if (copy_len > 0u) {
+                    detail::ring_read_bytes(u.rx_ring,
+                                            (u.rx_read_pos + sizeof(hdr)) % cap,
+                                            MutByteRef(dst.data(), copy_len));
+                }
+                u.rx_read_pos = (u.rx_read_pos + rec_bytes) % cap;
+                u.rx_used_bytes = (u.rx_used_bytes >= rec_bytes) ? (u.rx_used_bytes - rec_bytes) : 0u;
+                --u.rx_datagram_count;
+                return copy_len;
             }
-            u.head = (u.head + 1u) % u.rx_queue.size();
-            --u.count;
-            return copy_len;
+
+            const bool managed = s.worker_running.load(MemoryOrder::Acquire);
+            if (!managed && !polled_empty) {
+                // Socket empty & no background net-worker: unlock s.mu and poll NIC once.
+                polled_empty = true;
+            } else {
+                if (timeout_ms == 0u) {
+                    return Error{ErrorCode::WouldBlock, 0};
+                }
+                const u64 now = detail::net_now_ms();
+                if (!infinite && now >= deadline_ms) {
+                    return Error{ErrorCode::TimedOut, 0};
+                }
+                const u64 rem = infinite ? 5u : (deadline_ms - now);
+                const u64 slice = (rem < 2u) ? rem : (managed ? 5u : 1u);
+                keel::discard(s.event_cv.wait_for_ms(lk, slice));
+                polled_empty = false;
+                continue;
+            }
         }
-        if (timeout_ms == 0u) {
-            return Error{ErrorCode::WouldBlock, 0};
-        }
-        const u64 now = detail::net_now_ms();
-        if (!infinite && now >= deadline_ms) {
-            return Error{ErrorCode::TimedOut, 0};
-        }
-        const u64 rem = infinite ? 5u : (deadline_ms - now);
-        const u64 slice = (rem < 2u) ? rem : (s.worker_running.load(MemoryOrder::Acquire) ? 5u : 1u);
-        keel::discard(s.event_cv.wait_for_ms(lk, slice));
+        step_if_unmanaged();
     }
 }
 
@@ -355,9 +477,14 @@ Error NetStack::udp_close(u64 handle) noexcept {
     if (!u.active || u.gen != detail::handle_gen(handle)) return Error{ErrorCode::InvalidArgument, 0};
     u.active = false;
     u.local_port = 0u;
-    u.head = 0u;
-    u.tail = 0u;
-    u.count = 0u;
+    u.rx_read_pos = 0u;
+    u.rx_write_pos = 0u;
+    u.rx_used_bytes = 0u;
+    u.rx_datagram_count = 0u;
+    // Shrink oversized custom multi-MiB FMC buffers back to empty on close so RAM returns immediately.
+    if (u.rx_ring.size() > detail::kDefaultUdpRecvBufBytes) {
+        u.rx_ring = Array<u8>(m_state->alloc);
+    }
     m_state->event_cv.notify_all();
     return Error::ok();
 }
@@ -394,14 +521,15 @@ Error NetStack::dhcp_configure(u64 timeout_ms) noexcept {
     bool got_offer = false;
     detail::DhcpParsed offer{};
 
-    u8 pkt[576]{};
-    u8 rx[1024]{};
+    u8 pkt[320]{};
+    Array<u8> rx(m_state->alloc);
+    rx.resize(1024u, u8{0});
     Error final_err = Error{ErrorCode::TimedOut, 0};
 
     while (detail::net_now_ms() < deadline_ms) {
         const u64 now = detail::net_now_ms();
         if (last_tx_ms == 0u || now >= last_tx_ms + 800ULL) {
-            const u8 msg_type = got_offer ? 3u : 1u; // REQUEST or DISCOVER
+            const u8 msg_type = got_offer ? 3u : 1u;
             const usize plen = detail::build_dhcp_packet(pkt, sizeof(pkt), xid, our_mac, msg_type,
                                                          offer.yiaddr, offer.server_id, offer.has_server_id);
             keel::discard(udp_send_to(sock, NetEndpoint{NetIpv4::broadcast(), 67u}, ByteRef(pkt, plen)));
@@ -411,14 +539,14 @@ Error NetStack::dhcp_configure(u64 timeout_ms) noexcept {
         const u64 rem = (deadline_ms > detail::net_now_ms()) ? (deadline_ms - detail::net_now_ms()) : 0u;
         const u64 wait_ms = (rem < 100u) ? rem : 100u;
         NetEndpoint src{};
-        auto rr = udp_recv_from(sock, MutByteRef(rx, sizeof(rx)), src, wait_ms);
+        auto rr = udp_recv_from(sock, MutByteRef(rx.data(), rx.size()), src, wait_ms);
         if (rr.is_ok()) {
             detail::DhcpParsed parsed{};
-            if (detail::parse_dhcp_packet(ByteRef(rx, rr.value()), xid, our_mac, parsed)) {
+            if (detail::parse_dhcp_packet(ByteRef(rx.data(), rr.value()), xid, our_mac, parsed)) {
                 if (!got_offer && parsed.msg_type == 2u && !parsed.yiaddr.is_unspecified()) {
                     offer = parsed;
                     got_offer = true;
-                    last_tx_ms = 0u; // Immediately send DHCPREQUEST.
+                    last_tx_ms = 0u;
                 } else if (got_offer && parsed.msg_type == 5u && !parsed.yiaddr.is_unspecified()) {
                     NetInterfaceConfig applied{};
                     applied.local_ip = parsed.yiaddr;
@@ -429,11 +557,11 @@ Error NetStack::dhcp_configure(u64 timeout_ms) noexcept {
                     applied.gateway = !parsed.gateway.is_unspecified() ? parsed.gateway : offer.gateway;
                     applied.dns_server = !parsed.dns.is_unspecified() ? parsed.dns : offer.dns;
                     applied.time_wait_ms = saved_cfg.time_wait_ms;
+                    applied.mtu = saved_cfg.mtu;
                     configure_static(applied);
                     final_err = Error::ok();
                     break;
                 } else if (parsed.msg_type == 6u) {
-                    // DHCPNAK: restart discovery.
                     got_offer = false;
                     offer = detail::DhcpParsed{};
                     last_tx_ms = 0u;
@@ -461,9 +589,10 @@ Error NetStack::dns_resolve_a(StringRef hostname,
         return Error{ErrorCode::NotFound, 0};
     }
 
-    u8 query[512]{};
+    Array<u8> query(m_state->alloc);
+    query.resize(512u, u8{0});
     const u16 txid = as<u16>(detail::net_random_u32() & 0xFFFFu);
-    const usize qlen = detail::encode_dns_query(hostname, txid, query, sizeof(query));
+    const usize qlen = detail::encode_dns_query(hostname, txid, query.data(), query.size());
     if (qlen == 0u) return Error{ErrorCode::InvalidArgument, 0};
 
     auto sock_r = udp_open(NetIpv4::any(), 0u);
@@ -472,26 +601,27 @@ Error NetStack::dns_resolve_a(StringRef hostname,
 
     const u64 deadline_ms = detail::net_now_ms() + timeout_ms;
     u64 last_tx_ms = 0u;
-    u8 rx[1024]{};
+    Array<u8> rx(m_state->alloc);
+    rx.resize(1024u, u8{0});
     Error res = Error{ErrorCode::TimedOut, 0};
 
     while (detail::net_now_ms() < deadline_ms) {
         const u64 now = detail::net_now_ms();
         if (last_tx_ms == 0u || now >= last_tx_ms + 500ULL) {
-            keel::discard(udp_send_to(sock, NetEndpoint{dns_srv, 53u}, ByteRef(query, qlen)));
+            keel::discard(udp_send_to(sock, NetEndpoint{dns_srv, 53u}, ByteRef(query.data(), qlen)));
             last_tx_ms = now;
         }
         const u64 rem = (deadline_ms > detail::net_now_ms()) ? (deadline_ms - detail::net_now_ms()) : 0u;
         const u64 wait_ms = (rem < 100u) ? rem : 100u;
         NetEndpoint src{};
-        auto rr = udp_recv_from(sock, MutByteRef(rx, sizeof(rx)), src, wait_ms);
+        auto rr = udp_recv_from(sock, MutByteRef(rx.data(), rx.size()), src, wait_ms);
         if (rr.is_err()) continue;
 
-        const ByteRef pkt(rx, rr.value());
+        const ByteRef pkt(rx.data(), rr.value());
         if (pkt.size() < 12u) continue;
         if (detail::r_be16(pkt.data() + 0u) != txid) continue;
         const u16 flags = detail::r_be16(pkt.data() + 2u);
-        if ((flags & 0x8000u) == 0u) continue; // Not a response
+        if ((flags & 0x8000u) == 0u) continue;
         if ((flags & 0x000Fu) != 0u) {
             res = Error{ErrorCode::NotFound, as<i32>(flags & 0x000Fu)};
             break;
@@ -537,7 +667,6 @@ Error NetStack::dns_resolve_a(StringRef hostname,
                     out_addrs.push_back(ip);
                 }
             }
-            // CNAME (type 5) simply advances past rdlen; next A records carry the resolved IPv4.
             pos += rdlen;
         }
         if (!out_addrs.empty()) {

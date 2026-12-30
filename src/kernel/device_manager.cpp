@@ -810,14 +810,14 @@ void DeviceManager::bring_up_network_sync(StringRef cmdline, u32 dhcp_timeout_ms
 
     FixedString<256> eff_cmd{};
     eff_cmd.assign(cmdline);
-    if (eff_cmd.as_ref().find("ip=") == kInvalidIndex) {
+    if (eff_cmd.as_ref().find("ip=") == kInvalidIndex || eff_cmd.as_ref().find("mtu=") == kInvalidIndex) {
         const StringRef bcmd = boot_cmdline();
         if (!bcmd.empty()) {
             if (!eff_cmd.empty() && eff_cmd.size() < 255u) eff_cmd.append(" ");
             eff_cmd.append(bcmd);
         }
     }
-    if (eff_cmd.as_ref().find("ip=") == kInvalidIndex) {
+    if (eff_cmd.as_ref().find("ip=") == kInvalidIndex || eff_cmd.as_ref().find("mtu=") == kInvalidIndex) {
         static constexpr StringRef kCmdlinePaths[2] = {
             "/boot/cmdline.txt",
             "/data/cmdline.txt",
@@ -845,7 +845,28 @@ void DeviceManager::bring_up_network_sync(StringRef cmdline, u32 dhcp_timeout_ms
                     prev_space = false;
                 }
             }
-            if (eff_cmd.as_ref().find("ip=") != kInvalidIndex) break;
+            if (eff_cmd.as_ref().find("ip=") != kInvalidIndex &&
+                eff_cmd.as_ref().find("mtu=") != kInvalidIndex) {
+                break;
+            }
+        }
+    }
+
+    // Apply optional boot-time MTU (e.g. `mtu=9000` or `mtu=jumbo` for OEM-PA mini / FMC DAQ links).
+    u32 active_mtu = net.mtu();
+    StringRef mtu_spec{};
+    if (extract_cmdline_value(eff_cmd.as_ref(), "mtu=", mtu_spec)) {
+        u32 req_mtu = 0u;
+        if (mtu_spec == "jumbo") {
+            req_mtu = kJumboEthernetMtu;
+        } else if (auto mv = parse_u64(mtu_spec, 10); mv.is_ok()) {
+            req_mtu = as<u32>(mv.value());
+        }
+        if (req_mtu >= kMinEthernetMtu) {
+            const u32 clamped = (req_mtu > net.max_mtu()) ? net.max_mtu() : req_mtu;
+            if (net.set_mtu(clamped).is_ok()) {
+                active_mtu = clamped;
+            }
         }
     }
 
@@ -860,7 +881,7 @@ void DeviceManager::bring_up_network_sync(StringRef cmdline, u32 dhcp_timeout_ms
             StringRef tok{};
             if (extract_cmdline_value(eff_cmd.as_ref(), "mask=", tok)) keel::discard(parse_ipv4_literal(tok, mask));
             if (extract_cmdline_value(eff_cmd.as_ref(), "gw=", tok)) keel::discard(parse_ipv4_literal(tok, gw));
-            net.configure_static(NetInterfaceConfig{ip, mask, gw, NetIpv4(0u, 0u, 0u, 0u), 50u});
+            net.configure_static(NetInterfaceConfig{ip, mask, gw, NetIpv4(0u, 0u, 0u, 0u), 50u, active_mtu});
         }
     } else if (ip_spec == "dhcp" || is_qemu_nic(m_nic_name.as_ref(), m_active_nic->mac_addr())) {
         if (net.dhcp_configure(dhcp_timeout_ms).is_err()) {
@@ -870,6 +891,7 @@ void DeviceManager::bring_up_network_sync(StringRef cmdline, u32 dhcp_timeout_ms
                 NetIpv4(0u, 0u, 0u, 0u),
                 NetIpv4(0u, 0u, 0u, 0u),
                 50u,
+                active_mtu,
             });
         }
     } else {
@@ -881,6 +903,7 @@ void DeviceManager::bring_up_network_sync(StringRef cmdline, u32 dhcp_timeout_ms
                 NetIpv4(0u, 0u, 0u, 0u),
                 NetIpv4(0u, 0u, 0u, 0u),
                 50u,
+                active_mtu,
             });
         }
     }
@@ -891,8 +914,8 @@ void DeviceManager::bring_up_network_sync(StringRef cmdline, u32 dhcp_timeout_ms
         format_into(m_ip_str, "{}.{}.{}.{}", ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]);
         m_net_up = true;
     }
-    keel::println("[CMDECK] Network ready: {} ip={}.{}.{}.{}",
-                  m_nic_name.as_ref(), ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]);
+    keel::println("[CMDECK] Network ready: {} ip={}.{}.{}.{} mtu={}",
+                  m_nic_name.as_ref(), ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3], net.mtu());
     if (is_data_mounted() && !m_diag_app_name.empty()) {
         write_boot_diagnostics(m_diag_app_name.as_ref(), m_diag_renderer_name.as_ref());
     }
@@ -946,13 +969,29 @@ Error DeviceManager::reconfigure_network_ipv4(StringRef ip_cidr_or_dhcp, u32 dhc
         if (!parse_ipv4_cidr(ip_cidr_or_dhcp, ip, mask)) {
             return Error{ErrorCode::InvalidArgument, 0};
         }
-        net.configure_static(NetInterfaceConfig{ip, mask, NetIpv4(0u, 0u, 0u, 0u), NetIpv4(0u, 0u, 0u, 0u), 50u});
+        net.configure_static(NetInterfaceConfig{
+            ip, mask, NetIpv4(0u, 0u, 0u, 0u), NetIpv4(0u, 0u, 0u, 0u), 50u, net.mtu()
+        });
     }
     const NetIpv4 ip = net.config().local_ip;
     LockGuard<Mutex> lk(m_net_state_mu);
     format_into(m_ip_str, "{}.{}.{}.{}", ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]);
     m_net_up = true;
     return Error::ok();
+}
+
+u32 DeviceManager::network_mtu() const noexcept {
+    if (!m_net_started) {
+        return m_active_nic ? m_active_nic->mtu() : kDefaultEthernetMtu;
+    }
+    return kernel_net_stack().mtu();
+}
+
+Error DeviceManager::reconfigure_network_mtu(u32 new_mtu) noexcept {
+    if (!m_net_started) {
+        return m_active_nic ? m_active_nic->set_mtu(new_mtu) : Error{ErrorCode::InvalidData, 0};
+    }
+    return kernel_net_stack().set_mtu(new_mtu);
 }
 
 bool DeviceManager::is_network_up() const noexcept {
