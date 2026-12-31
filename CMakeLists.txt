@@ -233,6 +233,7 @@ else()
         "${KEEL_ROOT_DIR}/src/complex.cpp"
         "${KEEL_ROOT_DIR}/src/core.cpp"
         "${KEEL_ROOT_DIR}/src/format.cpp"
+        "${KEEL_ROOT_DIR}/src/fs_watch.cpp"
         "${KEEL_ROOT_DIR}/src/math.cpp"
         "${KEEL_ROOT_DIR}/src/number.cpp"
         "${KEEL_ROOT_DIR}/src/tensor_layout.cpp"
@@ -403,6 +404,9 @@ else()
             target_link_libraries(cmdeck_kernel_ecosystem PUBLIC cmdeck_kernel_font)
         endif()
         target_compile_definitions(cmdeck_kernel_ecosystem PUBLIC CMDECK_HAS_KEEL_NET=1)
+        if(NOT TARGET keel::net)
+            add_library(keel::net ALIAS cmdeck_kernel_ecosystem)
+        endif()
         if(KEEL_CRYPTO_ROOT_DIR AND KEEL_BIGNUM_ROOT_DIR)
             target_compile_definitions(cmdeck_kernel_ecosystem PUBLIC CMDECK_HAS_KEEL_CRYPTO=1)
             if(NOT TARGET keel::crypto)
@@ -414,6 +418,9 @@ else()
         endif()
         if(KEEL_HTTP_ROOT_DIR AND EXISTS "${KEEL_HTTP_ROOT_DIR}/src/http.cpp")
             target_compile_definitions(cmdeck_kernel_ecosystem PRIVATE KEEL_HTTP_USE_KEEL_NET=1 PUBLIC CMDECK_HAS_KEEL_HTTP=1)
+            if(NOT TARGET keel::http)
+                add_library(keel::http ALIAS cmdeck_kernel_ecosystem)
+            endif()
         endif()
     endif()
     if(KEEL_HWINFO_ROOT_DIR AND EXISTS "${KEEL_HWINFO_ROOT_DIR}/src/hwinfo_common.cpp" AND NOT TARGET keel::hwinfo)

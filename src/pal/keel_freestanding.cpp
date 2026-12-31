@@ -982,6 +982,31 @@ u32 NoAllocScope::violations() const noexcept {
     return 0u;
 }
 
+IgnoreLeaksScope::IgnoreLeaksScope(bool enabled) noexcept : m_enabled(enabled) {}
+IgnoreLeaksScope::~IgnoreLeaksScope() noexcept = default;
+bool IgnoreLeaksScope::is_active() noexcept { return false; }
+
+MemoryTagId register_memory_tag(StringRef) noexcept { return kUntaggedMemoryTag; }
+StringRef memory_tag_name(MemoryTagId) noexcept { return "Untagged"; }
+void set_memory_tag_budget(MemoryTagId, u64) noexcept {}
+void set_memory_tag_budget(StringRef, u64) noexcept {}
+MemoryTagStats memory_tag_stats(MemoryTagId) noexcept { return MemoryTagStats{}; }
+MemoryTagStats memory_tag_stats(StringRef) noexcept { return MemoryTagStats{}; }
+usize collect_memory_tag_stats(MutArrayRef<MemoryTagStats>) noexcept { return 0u; }
+void reset_memory_tag_peaks() noexcept {}
+void format_memory_tag_report(FunctionRef<void(StringRef)>) noexcept {}
+
+MemoryTagScope::MemoryTagScope(MemoryTagId id, SourceLocation loc) noexcept
+    : m_prev_id(kUntaggedMemoryTag), m_tag_id(id), m_prev_loc{}, m_loc(loc) {}
+
+MemoryTagScope::MemoryTagScope(StringRef, SourceLocation loc) noexcept
+    : m_prev_id(kUntaggedMemoryTag), m_tag_id(kUntaggedMemoryTag), m_prev_loc{}, m_loc(loc) {}
+
+MemoryTagScope::~MemoryTagScope() noexcept = default;
+
+MemoryTagId MemoryTagScope::active_tag_id() noexcept { return kUntaggedMemoryTag; }
+SourceLocation MemoryTagScope::active_location() noexcept { return SourceLocation{}; }
+
 Result<usize> stdin_read(MutByteRef) noexcept { return Error{ErrorCode::NotSupported, 0}; }
 void stdout_write(StringRef str) noexcept {
     cmdeck::IrqSpinLockGuard guard(cmdeck::g_console_lock);

@@ -152,6 +152,10 @@ Optional<String> process_which(StringRef program, Allocator* alloc) {
     return kNullOpt;
 }
 
+bool process_spawn_supported() noexcept {
+    return false;
+}
+
 u64 process_id() noexcept {
     return 1u;
 }
