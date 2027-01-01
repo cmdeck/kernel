@@ -19,6 +19,7 @@ enum class GpuBackendKind : u8 {
     Amd = 4,
     RpiV3d = 5,
     RockchipMali = 6,
+    Nvidia = 7,
 };
 
 [[nodiscard]] constexpr StringRef gpu_backend_kind_name(GpuBackendKind kind) noexcept {
@@ -30,6 +31,7 @@ enum class GpuBackendKind : u8 {
         case GpuBackendKind::Amd: return "amd";
         case GpuBackendKind::RpiV3d: return "rpi-v3d";
         case GpuBackendKind::RockchipMali: return "rockchip-mali";
+        case GpuBackendKind::Nvidia: return "nvidia";
     }
     return "unknown";
 }
