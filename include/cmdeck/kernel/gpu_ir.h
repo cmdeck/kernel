@@ -12,6 +12,7 @@ namespace cmdeck {
 enum class GpuShaderStage : u8 {
     Vertex = 0,
     Fragment = 1,
+    Compute = 2,
 };
 
 enum class GpuIrBase : u8 {
@@ -21,6 +22,7 @@ enum class GpuIrBase : u8 {
     UInt = 3,
     Float = 4,
     Sampler2D = 5,
+    Float64 = 6,
 };
 
 struct GpuIrType {
@@ -34,6 +36,10 @@ struct GpuIrType {
     }
     [[nodiscard]] constexpr bool is_matrix() const noexcept { return cols > 1u; }
     [[nodiscard]] constexpr bool is_float() const noexcept { return base == GpuIrBase::Float; }
+    [[nodiscard]] constexpr bool is_float64() const noexcept { return base == GpuIrBase::Float64; }
+    [[nodiscard]] constexpr bool is_any_float() const noexcept {
+        return base == GpuIrBase::Float || base == GpuIrBase::Float64;
+    }
 };
 
 enum class GpuIrOp : u16 {
@@ -139,6 +145,34 @@ enum class GpuIrOp : u16 {
     EndLoop,
     Return,
     Discard,
+
+    // Compute Shader, FP64 Math, FFT, & Quantized Tensor Ops (KeelGpuIr::Compute)
+    ImmFloat64,
+    F2D,
+    D2F,
+    BitReverseU32,
+    LoadGlobalId,       // aux0 = axis (0=X, 1=Y, 2=Z)
+    LoadLocalId,        // aux0 = axis (0=X, 1=Y, 2=Z)
+    LoadWorkgroupId,    // aux0 = axis (0=X, 1=Y, 2=Z)
+    LoadSubgroupLaneId,
+    LoadSubgroupSize,
+    LoadPushConstU32,   // aux0 = dword index (0..15)
+    BufferLoadU32,      // aux0 = binding slot, src[0] = u32 element index
+    BufferLoadU32x4,    // aux0 = binding slot, src[0] = vec4(16B) element index -> uvec4/vec4
+    BufferStoreU32,     // aux0 = binding slot, src[0] = u32 element index, src[1] = value
+    BufferStoreU32x4,   // aux0 = binding slot, src[0] = vec4(16B) element index, src[1] = uvec4/vec4
+    BufferAtomicAddU32, // aux0 = binding slot, src[0] = u32 element index, src[1] = addend -> old value
+    SharedLoadU32,      // src[0] = u32 dword index in workgroup SharedMemory
+    SharedStoreU32,     // src[0] = u32 dword index, src[1] = 32-bit value
+    WorkgroupBarrier,   // Synchronizes all threads + SharedMemory in workgroup (BAR.SYNC)
+    MemoryBarrierBuffer,// Global SSBO memory fence (MEMBAR.GPU)
+    UnpackF16x2,        // src[0] = packed u32 (lo=fp16_0, hi=fp16_1) -> vec2<f32>
+    PackF16x2,          // src[0] = vec2<f32> (or src[0], src[1] scalars) -> packed u32
+    IDot4S8,            // dp4a: dot4(i8x4(src[0]), i8x4(src[1])) + i32(src[2]) -> i32
+    SubgroupAddF32,     // Warp/wave butterfly sum reduction of f32(src[0])
+    SubgroupAddF64,     // Warp/wave butterfly sum reduction of f64(src[0])
+    SubgroupMaxF32,     // Warp/wave butterfly max reduction of f32(src[0])
+    SubgroupShuffleXor, // src[0] = value, src[1] = lane xor mask
 };
 
 inline constexpr u32 kGpuIrNoReg = 0xFFFFFFFFu;
@@ -161,6 +195,7 @@ struct GpuIrInst {
     u32 aux0 = 0u; // slot / reg index / lane index
     u32 aux1 = 0u; // array size / component / extra
     f32 imm_f = 0.0f;
+    f64 imm_d = 0.0;
     i32 imm_i = 0;
 };
 
@@ -199,6 +234,10 @@ struct GpuIrModule {
     u32 const_vec4_count = 0u;
     u32 sampler_count = 0u;
     u32 out_color_count = 1u;
+    u32 workgroup_size[3]{1u, 1u, 1u};
+    u32 shared_mem_bytes = 0u;
+    u32 ssbo_count = 0u;
+    u32 push_const_bytes = 0u;
     bool uses_vertex_id = false;
     bool uses_instance_id = false;
     bool uses_frag_coord = false;
@@ -252,5 +291,17 @@ struct GpuIrRegAllocResult {
 /// identical `generic_slot` indices.
 [[nodiscard]] Error link_ir_varyings(GpuIrModule& vs,
                                      GpuIrModule& fs) noexcept;
+
+/// Deterministic host/reference software executor for `GpuShaderStage::Compute` modules.
+/// Executes lockstep workgroups with `SharedMemory`, `WorkgroupBarrier`, IEEE-754 `Fma`
+/// (`f32` and `f64`), `BitReverseU32`, `UnpackF16x2`/`PackF16x2`, `IDot4S8` (`dp4a`),
+/// and warp/subgroup reductions (`subgroup_size`, e.g. 32 for NVIDIA).
+[[nodiscard]] Error execute_gpu_ir_compute_host(const GpuIrModule& mod,
+                                                const u32 grid_dim[3],
+                                                const u32* block_dim_override,
+                                                ArrayRef<MutByteRef> ssbos,
+                                                ByteRef push_constants,
+                                                u32 subgroup_size = 32u,
+                                                u32 dynamic_shared_bytes = 0u) noexcept;
 
 } // namespace cmdeck

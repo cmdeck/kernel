@@ -54,6 +54,7 @@ set(CMDECK_KERNEL_PORTABLE_SOURCES
     src/video/builtin_mono_ttf.cpp
     src/video/edid.cpp
     src/video/fb_console.cpp
+    src/video/gpu_compute_hal.cpp
     src/video/gpu_hal.cpp
     src/video/gpu_ir.cpp
 )

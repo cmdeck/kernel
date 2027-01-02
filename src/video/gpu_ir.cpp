@@ -2546,7 +2546,8 @@ Error scalarize_ir(GpuIrModule& mod) noexcept {
         const bool is_ctrl = (in.op == GpuIrOp::If || in.op == GpuIrOp::Else || in.op == GpuIrOp::EndIf ||
                               in.op == GpuIrOp::Loop || in.op == GpuIrOp::Break ||
                               in.op == GpuIrOp::Continue || in.op == GpuIrOp::EndLoop ||
-                              in.op == GpuIrOp::Return || in.op == GpuIrOp::Discard);
+                              in.op == GpuIrOp::Return || in.op == GpuIrOp::Discard ||
+                              in.op == GpuIrOp::WorkgroupBarrier || in.op == GpuIrOp::MemoryBarrierBuffer);
 
         if (in.op == GpuIrOp::Dot) {
             const u8 n = (in.aux1 >= 1u && in.aux1 <= 4u) ? as<u8>(in.aux1) : 4u;
@@ -2813,6 +2814,726 @@ Error link_ir_varyings(GpuIrModule& vs, GpuIrModule& fs) noexcept {
         }
         if (!matched) {
             return Error{ErrorCode::NotFound, 0};
+        }
+    }
+    return Error::ok();
+}
+
+namespace {
+
+[[nodiscard]] constexpr u32 ir_bit_reverse_u32(u32 v) noexcept {
+    v = ((v >> 1u) & 0x55555555u) | ((v & 0x55555555u) << 1u);
+    v = ((v >> 2u) & 0x33333333u) | ((v & 0x33333333u) << 2u);
+    v = ((v >> 4u) & 0x0F0F0F0Fu) | ((v & 0x0F0F0F0Fu) << 4u);
+    v = ((v >> 8u) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8u);
+    return (v >> 16u) | (v << 16u);
+}
+
+[[nodiscard]] inline f32 ir_f16_to_f32(u16 h) noexcept {
+    const u32 sign = as<u32>(h & 0x8000u) << 16u;
+    const u32 exp = as<u32>((h >> 10u) & 0x1Fu);
+    u32 mant = as<u32>(h & 0x03FFu);
+    u32 bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            u32 e = 127u - 14u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1u;
+                --e;
+            }
+            mant &= 0x03FFu;
+            bits = sign | (e << 23u) | (mant << 13u);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        bits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
+    }
+    return keel::bit_cast<f32>(bits);
+}
+
+[[nodiscard]] inline u16 ir_f32_to_f16(f32 val) noexcept {
+    const u32 bits = keel::bit_cast<u32>(val);
+    const u32 sign = (bits >> 16u) & 0x8000u;
+    const i32 exp = as<i32>((bits >> 23u) & 0xFFu) - 127 + 15;
+    u32 mant = bits & 0x007FFFFFu;
+    if (((bits >> 23u) & 0xFFu) == 0xFFu) {
+        if (mant != 0u) return as<u16>(sign | 0x7E00u);
+        return as<u16>(sign | 0x7C00u);
+    }
+    if (exp <= 0) {
+        if (exp < -10) return as<u16>(sign);
+        mant |= 0x00800000u;
+        const u32 shift = as<u32>(14 - exp);
+        const u32 half_bit = 1u << (shift - 1u);
+        const u32 sticky = (mant & (half_bit - 1u)) != 0u ? 1u : 0u;
+        u32 sub = mant >> shift;
+        if ((mant & half_bit) != 0u && (sticky != 0u || (sub & 1u) != 0u)) {
+            ++sub;
+        }
+        return as<u16>(sign | (sub & 0x03FFu));
+    }
+    if (exp >= 31) {
+        return as<u16>(sign | 0x7C00u);
+    }
+    const u32 round_bit = 0x00001000u;
+    const u32 sticky = (mant & 0x00000FFFu) != 0u ? 1u : 0u;
+    u32 h_mant = mant >> 13u;
+    u32 h_exp = as<u32>(exp);
+    if ((mant & round_bit) != 0u && (sticky != 0u || (h_mant & 1u) != 0u)) {
+        ++h_mant;
+        if (h_mant >= 0x0400u) {
+            h_mant = 0u;
+            ++h_exp;
+            if (h_exp >= 31u) return as<u16>(sign | 0x7C00u);
+        }
+    }
+    return as<u16>(sign | (h_exp << 10u) | (h_mant & 0x03FFu));
+}
+
+[[nodiscard]] inline f64 ir_fma_f64(f64 a, f64 b, f64 c) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_fma(a, b, c);
+#else
+    return a * b + c;
+#endif
+}
+
+[[nodiscard]] inline f32 ir_fma_f32(f32 a, f32 b, f32 c) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_fmaf(a, b, c);
+#else
+    return as<f32>(as<f64>(a) * as<f64>(b) + as<f64>(c));
+#endif
+}
+
+[[nodiscard]] inline f32 ir_sqrt_f32(f32 x) noexcept {
+    if (x <= 0.0f) return 0.0f;
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_sqrtf(x);
+#else
+    f32 g = x;
+    for (u32 i = 0u; i < 6u; ++i) g = 0.5f * (g + x / g);
+    return g;
+#endif
+}
+
+[[nodiscard]] inline f64 ir_sqrt_f64(f64 x) noexcept {
+    if (x <= 0.0) return 0.0;
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_sqrt(x);
+#else
+    f64 g = x;
+    for (u32 i = 0u; i < 8u; ++i) g = 0.5 * (g + x / g);
+    return g;
+#endif
+}
+
+struct ComputeCfTargets {
+    u32 jump_false_or_end = 0u; // For If: index of Else+1 or EndIf+1; for Else: index of EndIf+1
+    u32 loop_start = 0u;        // For EndLoop/Continue: index of Loop+1
+    u32 loop_after = 0u;        // For Break: index of EndLoop+1
+};
+
+struct ComputeRegVal {
+    u64 lanes[4]{0ULL, 0ULL, 0ULL, 0ULL};
+};
+
+} // namespace
+
+Error execute_gpu_ir_compute_host(const GpuIrModule& mod,
+                                  const u32 grid_dim[3],
+                                  const u32* block_dim_override,
+                                  ArrayRef<MutByteRef> ssbos,
+                                  ByteRef push_constants,
+                                  u32 subgroup_size,
+                                  u32 dynamic_shared_bytes) noexcept {
+    if (mod.stage != GpuShaderStage::Compute || grid_dim == nullptr) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const u32 bx = (block_dim_override && block_dim_override[0] != 0u) ? block_dim_override[0] : mod.workgroup_size[0];
+    const u32 by = (block_dim_override && block_dim_override[1] != 0u) ? block_dim_override[1] : mod.workgroup_size[1];
+    const u32 bz = (block_dim_override && block_dim_override[2] != 0u) ? block_dim_override[2] : mod.workgroup_size[2];
+    if (bx == 0u || by == 0u || bz == 0u || bx > 1024u || by > 1024u || bz > 64u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const u64 wg_threads64 = as<u64>(bx) * as<u64>(by) * as<u64>(bz);
+    if (wg_threads64 == 0ULL || wg_threads64 > 1024ULL) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const u32 wg_threads = as<u32>(wg_threads64);
+    const u32 warp_sz = (subgroup_size == 0u) ? 32u : subgroup_size;
+    const usize n_insts = mod.insts.size();
+    const usize n_vregs = mod.vreg_types.size();
+
+    // Build structured control-flow jump table once.
+    Array<ComputeCfTargets> cf{};
+    cf.resize(n_insts, ComputeCfTargets{});
+    Array<u32> if_stack{};
+    Array<u32> loop_stack{};
+    Array<Array<u32>> break_lists{};
+    for (usize pc = 0u; pc < n_insts; ++pc) {
+        const GpuIrOp op = mod.insts[pc].op;
+        if (op == GpuIrOp::If) {
+            if_stack.push_back(as<u32>(pc));
+        } else if (op == GpuIrOp::Else) {
+            if (if_stack.empty()) return Error{ErrorCode::InvalidData, as<i32>(pc)};
+            const u32 if_pc = if_stack.back();
+            cf[if_pc].jump_false_or_end = as<u32>(pc + 1u);
+            if_stack.back() = as<u32>(pc);
+        } else if (op == GpuIrOp::EndIf) {
+            if (if_stack.empty()) return Error{ErrorCode::InvalidData, as<i32>(pc)};
+            const u32 prev_pc = if_stack.back();
+            if_stack.pop_back();
+            cf[prev_pc].jump_false_or_end = as<u32>(pc + 1u);
+        } else if (op == GpuIrOp::Loop) {
+            loop_stack.push_back(as<u32>(pc));
+            break_lists.push_back(Array<u32>{});
+        } else if (op == GpuIrOp::Continue) {
+            if (loop_stack.empty()) return Error{ErrorCode::InvalidData, as<i32>(pc)};
+            cf[pc].loop_start = loop_stack.back() + 1u;
+        } else if (op == GpuIrOp::Break) {
+            if (break_lists.empty()) return Error{ErrorCode::InvalidData, as<i32>(pc)};
+            break_lists.back().push_back(as<u32>(pc));
+        } else if (op == GpuIrOp::EndLoop) {
+            if (loop_stack.empty()) return Error{ErrorCode::InvalidData, as<i32>(pc)};
+            const u32 lp_pc = loop_stack.back();
+            loop_stack.pop_back();
+            cf[pc].loop_start = lp_pc + 1u;
+            const auto& bl = break_lists.back();
+            for (usize k = 0u; k < bl.size(); ++k) {
+                cf[bl[k]].loop_after = as<u32>(pc + 1u);
+            }
+            break_lists.pop_back();
+        }
+    }
+    if (!if_stack.empty() || !loop_stack.empty()) {
+        return Error{ErrorCode::InvalidData, 0};
+    }
+
+    const usize smem_bytes = as<usize>(mod.shared_mem_bytes) + as<usize>(dynamic_shared_bytes);
+    const usize smem_dwords = (smem_bytes + 3u) / 4u;
+    Array<u32> shared_mem{};
+    shared_mem.resize(smem_dwords, 0u);
+
+    Array<ComputeRegVal> thread_regs{};
+    thread_regs.resize(as<usize>(wg_threads) * n_vregs, ComputeRegVal{});
+    Array<u32> thread_pc{};
+    thread_pc.resize(wg_threads, 0u);
+    Array<bool> thread_done{};
+    thread_done.resize(wg_threads, false);
+
+    auto reg_at = [&thread_regs, n_vregs](u32 tid, u32 vreg) noexcept -> ComputeRegVal& {
+        return thread_regs[as<usize>(tid) * n_vregs + as<usize>(vreg)];
+    };
+
+    auto read_src_f32 = [&thread_regs, n_vregs](u32 tid, const GpuIrInst& in, usize s_idx, u8 comp) noexcept -> f32 {
+        const u32 sr = in.src[s_idx];
+        if (sr == kGpuIrNoReg || as<usize>(sr) >= n_vregs) return 0.0f;
+        const u8 sw = in.src_swiz[s_idx][comp & 3u] & 3u;
+        const u32 raw = as<u32>(thread_regs[as<usize>(tid) * n_vregs + as<usize>(sr)].lanes[sw] & 0xFFFFFFFFULL);
+        f32 v = keel::bit_cast<f32>(raw);
+        if ((in.src_abs & (1u << s_idx)) != 0u) v = (v < 0.0f) ? -v : v;
+        if ((in.src_neg & (1u << s_idx)) != 0u) v = -v;
+        return v;
+    };
+
+    auto read_src_f64 = [&thread_regs, n_vregs](u32 tid, const GpuIrInst& in, usize s_idx, u8 comp) noexcept -> f64 {
+        const u32 sr = in.src[s_idx];
+        if (sr == kGpuIrNoReg || as<usize>(sr) >= n_vregs) return 0.0;
+        const u8 sw = in.src_swiz[s_idx][comp & 3u] & 3u;
+        const u64 raw = thread_regs[as<usize>(tid) * n_vregs + as<usize>(sr)].lanes[sw];
+        f64 v = keel::bit_cast<f64>(raw);
+        if ((in.src_abs & (1u << s_idx)) != 0u) v = (v < 0.0) ? -v : v;
+        if ((in.src_neg & (1u << s_idx)) != 0u) v = -v;
+        return v;
+    };
+
+    auto read_src_u32 = [&thread_regs, n_vregs](u32 tid, const GpuIrInst& in, usize s_idx, u8 comp) noexcept -> u32 {
+        const u32 sr = in.src[s_idx];
+        if (sr == kGpuIrNoReg || as<usize>(sr) >= n_vregs) return 0u;
+        const u8 sw = in.src_swiz[s_idx][comp & 3u] & 3u;
+        return as<u32>(thread_regs[as<usize>(tid) * n_vregs + as<usize>(sr)].lanes[sw] & 0xFFFFFFFFULL);
+    };
+
+    auto read_src_i32 = [&thread_regs, n_vregs](u32 tid, const GpuIrInst& in, usize s_idx, u8 comp) noexcept -> i32 {
+        const u32 sr = in.src[s_idx];
+        if (sr == kGpuIrNoReg || as<usize>(sr) >= n_vregs) return 0;
+        const u8 sw = in.src_swiz[s_idx][comp & 3u] & 3u;
+        const u32 raw = as<u32>(thread_regs[as<usize>(tid) * n_vregs + as<usize>(sr)].lanes[sw] & 0xFFFFFFFFULL);
+        return keel::bit_cast<i32>(raw);
+    };
+
+    auto write_dst_u32 = [&thread_regs, n_vregs](u32 tid, const GpuIrInst& in, u8 comp, u32 val) noexcept {
+        if (in.dst == kGpuIrNoReg || as<usize>(in.dst) >= n_vregs) return;
+        const u8 mask = (in.write_mask != 0u) ? in.write_mask : u8{1u};
+        if ((mask & (1u << comp)) != 0u) {
+            thread_regs[as<usize>(tid) * n_vregs + as<usize>(in.dst)].lanes[comp & 3u] = as<u64>(val);
+        }
+    };
+
+    auto write_dst_f32 = [&thread_regs, n_vregs](u32 tid, const GpuIrInst& in, u8 comp, f32 val) noexcept {
+        if (in.dst == kGpuIrNoReg || as<usize>(in.dst) >= n_vregs) return;
+        const u8 mask = (in.write_mask != 0u) ? in.write_mask : u8{1u};
+        if ((mask & (1u << comp)) != 0u) {
+            thread_regs[as<usize>(tid) * n_vregs + as<usize>(in.dst)].lanes[comp & 3u] =
+                as<u64>(keel::bit_cast<u32>(val));
+        }
+    };
+
+    auto write_dst_f64 = [&thread_regs, n_vregs](u32 tid, const GpuIrInst& in, u8 comp, f64 val) noexcept {
+        if (in.dst == kGpuIrNoReg || as<usize>(in.dst) >= n_vregs) return;
+        const u8 mask = (in.write_mask != 0u) ? in.write_mask : u8{1u};
+        if ((mask & (1u << comp)) != 0u) {
+            thread_regs[as<usize>(tid) * n_vregs + as<usize>(in.dst)].lanes[comp & 3u] = keel::bit_cast<u64>(val);
+        }
+    };
+
+    for (u32 wz = 0u; wz < grid_dim[2]; ++wz) {
+        for (u32 wy = 0u; wy < grid_dim[1]; ++wy) {
+            for (u32 wx = 0u; wx < grid_dim[0]; ++wx) {
+                for (usize s = 0u; s < smem_dwords; ++s) shared_mem[s] = 0u;
+                for (usize r = 0u; r < thread_regs.size(); ++r) thread_regs[r] = ComputeRegVal{};
+                for (u32 t = 0u; t < wg_threads; ++t) {
+                    thread_pc[t] = 0u;
+                    thread_done[t] = (n_insts == 0u);
+                }
+
+                constexpr u32 kMaxStepsPerThread = 2000000u;
+                u32 barrier_guard = 0u;
+                while (true) {
+                    bool any_active = false;
+                    for (u32 t = 0u; t < wg_threads; ++t) {
+                        if (!thread_done[t]) {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                    if (!any_active) break;
+                    if (++barrier_guard > kMaxStepsPerThread) {
+                        return Error{ErrorCode::TimedOut, 0};
+                    }
+
+                    // Advance every active thread until End/Return or a collective barrier / subgroup op.
+                    for (u32 tid = 0u; tid < wg_threads; ++tid) {
+                        if (thread_done[tid]) continue;
+                        const u32 lx = tid % bx;
+                        const u32 ly = (tid / bx) % by;
+                        const u32 lz = tid / (bx * by);
+                        const u32 gx = wx * bx + lx;
+                        const u32 gy = wy * by + ly;
+                        const u32 gz = wz * bz + lz;
+                        const u32 lane_id = tid % warp_sz;
+
+                        u32 steps = 0u;
+                        while (as<usize>(thread_pc[tid]) < n_insts) {
+                            if (++steps > kMaxStepsPerThread) {
+                                return Error{ErrorCode::TimedOut, 0};
+                            }
+                            const u32 pc = thread_pc[tid];
+                            const GpuIrInst& in = mod.insts[pc];
+                            const GpuIrOp op = in.op;
+                            const u8 comps = (in.type.comps >= 1u && in.type.comps <= 4u) ? in.type.comps : u8{1u};
+                            const bool is_f64 = (in.type.base == GpuIrBase::Float64);
+
+                            // Collective workgroup/subgroup operations yield to lockstep phase below.
+                            if (op == GpuIrOp::WorkgroupBarrier || op == GpuIrOp::SubgroupAddF32 ||
+                                op == GpuIrOp::SubgroupAddF64 || op == GpuIrOp::SubgroupMaxF32 ||
+                                op == GpuIrOp::SubgroupShuffleXor) {
+                                break;
+                            }
+
+                            if (op == GpuIrOp::Return || op == GpuIrOp::Discard) {
+                                thread_done[tid] = true;
+                                break;
+                            }
+                            if (op == GpuIrOp::If) {
+                                const u32 cond = read_src_u32(tid, in, 0u, 0u);
+                                thread_pc[tid] = (cond != 0u) ? (pc + 1u) : cf[pc].jump_false_or_end;
+                                continue;
+                            }
+                            if (op == GpuIrOp::Else) {
+                                thread_pc[tid] = cf[pc].jump_false_or_end;
+                                continue;
+                            }
+                            if (op == GpuIrOp::EndIf || op == GpuIrOp::Loop ||
+                                op == GpuIrOp::MemoryBarrierBuffer || op == GpuIrOp::Nop) {
+                                thread_pc[tid] = pc + 1u;
+                                continue;
+                            }
+                            if (op == GpuIrOp::Continue || op == GpuIrOp::EndLoop) {
+                                thread_pc[tid] = cf[pc].loop_start;
+                                continue;
+                            }
+                            if (op == GpuIrOp::Break) {
+                                thread_pc[tid] = cf[pc].loop_after;
+                                continue;
+                            }
+
+                            if (op == GpuIrOp::ImmFloat) {
+                                for (u8 c = 0u; c < 4u; ++c) write_dst_f32(tid, in, c, in.imm_f);
+                            } else if (op == GpuIrOp::ImmFloat64) {
+                                for (u8 c = 0u; c < 4u; ++c) write_dst_f64(tid, in, c, in.imm_d);
+                            } else if (op == GpuIrOp::ImmInt || op == GpuIrOp::ImmUInt) {
+                                for (u8 c = 0u; c < 4u; ++c) write_dst_u32(tid, in, c, keel::bit_cast<u32>(in.imm_i));
+                            } else if (op == GpuIrOp::ImmBool) {
+                                for (u8 c = 0u; c < 4u; ++c) write_dst_u32(tid, in, c, (in.imm_i != 0) ? 1u : 0u);
+                            } else if (op == GpuIrOp::Mov) {
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    if (is_f64) write_dst_f64(tid, in, c, read_src_f64(tid, in, 0u, c));
+                                    else if (in.type.is_float()) write_dst_f32(tid, in, c, read_src_f32(tid, in, 0u, c));
+                                    else write_dst_u32(tid, in, c, read_src_u32(tid, in, 0u, c));
+                                }
+                            } else if (op == GpuIrOp::ExtractLane) {
+                                const u8 ln = as<u8>(in.aux0 & 3u);
+                                if (is_f64 && in.src[0] != kGpuIrNoReg) {
+                                    write_dst_f64(tid, in, 0u, keel::bit_cast<f64>(reg_at(tid, in.src[0]).lanes[ln]));
+                                } else if (in.src[0] != kGpuIrNoReg) {
+                                    write_dst_u32(tid, in, 0u, as<u32>(reg_at(tid, in.src[0]).lanes[ln] & 0xFFFFFFFFULL));
+                                }
+                            } else if (op == GpuIrOp::InsertLane) {
+                                if (in.src[0] != kGpuIrNoReg && in.dst != kGpuIrNoReg) {
+                                    reg_at(tid, in.dst) = reg_at(tid, in.src[0]);
+                                    const u8 ln = as<u8>(in.aux0 & 3u);
+                                    if (is_f64) reg_at(tid, in.dst).lanes[ln] = keel::bit_cast<u64>(read_src_f64(tid, in, 1u, 0u));
+                                    else reg_at(tid, in.dst).lanes[ln] = as<u64>(read_src_u32(tid, in, 1u, 0u));
+                                }
+                            } else if (op == GpuIrOp::LoadGlobalId) {
+                                const u32 v = (in.aux0 == 0u) ? gx : ((in.aux0 == 1u) ? gy : gz);
+                                write_dst_u32(tid, in, 0u, v);
+                            } else if (op == GpuIrOp::LoadLocalId) {
+                                const u32 v = (in.aux0 == 0u) ? lx : ((in.aux0 == 1u) ? ly : lz);
+                                write_dst_u32(tid, in, 0u, v);
+                            } else if (op == GpuIrOp::LoadWorkgroupId) {
+                                const u32 v = (in.aux0 == 0u) ? wx : ((in.aux0 == 1u) ? wy : wz);
+                                write_dst_u32(tid, in, 0u, v);
+                            } else if (op == GpuIrOp::LoadSubgroupLaneId) {
+                                write_dst_u32(tid, in, 0u, lane_id);
+                            } else if (op == GpuIrOp::LoadSubgroupSize) {
+                                write_dst_u32(tid, in, 0u, warp_sz);
+                            } else if (op == GpuIrOp::LoadPushConstU32) {
+                                const usize byte_off = as<usize>(in.aux0) * 4u;
+                                u32 v = 0u;
+                                if (byte_off + 4u <= push_constants.size()) {
+                                    mem_copy(&v, push_constants.data() + byte_off, sizeof(v));
+                                }
+                                write_dst_u32(tid, in, 0u, v);
+                            } else if (op == GpuIrOp::BufferLoadU32) {
+                                const u32 slot = in.aux0;
+                                const usize byte_off = as<usize>(read_src_u32(tid, in, 0u, 0u)) * 4u;
+                                u32 v = 0u;
+                                if (as<usize>(slot) < ssbos.size() && byte_off + 4u <= ssbos[slot].size()) {
+                                    mem_copy(&v, ssbos[slot].data() + byte_off, sizeof(v));
+                                }
+                                write_dst_u32(tid, in, 0u, v);
+                            } else if (op == GpuIrOp::BufferLoadU32x4) {
+                                const u32 slot = in.aux0;
+                                const usize byte_off = as<usize>(read_src_u32(tid, in, 0u, 0u)) * 16u;
+                                u32 v[4]{0u, 0u, 0u, 0u};
+                                if (as<usize>(slot) < ssbos.size() && byte_off + 16u <= ssbos[slot].size()) {
+                                    mem_copy(v, ssbos[slot].data() + byte_off, sizeof(v));
+                                }
+                                for (u8 c = 0u; c < 4u; ++c) write_dst_u32(tid, in, c, v[c]);
+                            } else if (op == GpuIrOp::BufferStoreU32) {
+                                const u32 slot = in.aux0;
+                                const usize byte_off = as<usize>(read_src_u32(tid, in, 0u, 0u)) * 4u;
+                                const u32 v = read_src_u32(tid, in, 1u, 0u);
+                                if (as<usize>(slot) < ssbos.size() && byte_off + 4u <= ssbos[slot].size()) {
+                                    mem_copy(ssbos[slot].data() + byte_off, &v, sizeof(v));
+                                }
+                            } else if (op == GpuIrOp::BufferStoreU32x4) {
+                                const u32 slot = in.aux0;
+                                const usize byte_off = as<usize>(read_src_u32(tid, in, 0u, 0u)) * 16u;
+                                u32 v[4]{
+                                    read_src_u32(tid, in, 1u, 0u),
+                                    read_src_u32(tid, in, 1u, 1u),
+                                    read_src_u32(tid, in, 1u, 2u),
+                                    read_src_u32(tid, in, 1u, 3u),
+                                };
+                                if (as<usize>(slot) < ssbos.size() && byte_off + 16u <= ssbos[slot].size()) {
+                                    mem_copy(ssbos[slot].data() + byte_off, v, sizeof(v));
+                                }
+                            } else if (op == GpuIrOp::BufferAtomicAddU32) {
+                                const u32 slot = in.aux0;
+                                const usize byte_off = as<usize>(read_src_u32(tid, in, 0u, 0u)) * 4u;
+                                const u32 addend = read_src_u32(tid, in, 1u, 0u);
+                                u32 old_v = 0u;
+                                if (as<usize>(slot) < ssbos.size() && byte_off + 4u <= ssbos[slot].size()) {
+                                    mem_copy(&old_v, ssbos[slot].data() + byte_off, sizeof(old_v));
+                                    const u32 new_v = old_v + addend;
+                                    mem_copy(ssbos[slot].data() + byte_off, &new_v, sizeof(new_v));
+                                }
+                                write_dst_u32(tid, in, 0u, old_v);
+                            } else if (op == GpuIrOp::SharedLoadU32) {
+                                const usize idx = as<usize>(read_src_u32(tid, in, 0u, 0u));
+                                const u32 v = (idx < shared_mem.size()) ? shared_mem[idx] : 0u;
+                                write_dst_u32(tid, in, 0u, v);
+                            } else if (op == GpuIrOp::SharedStoreU32) {
+                                const usize idx = as<usize>(read_src_u32(tid, in, 0u, 0u));
+                                const u32 v = read_src_u32(tid, in, 1u, 0u);
+                                if (idx < shared_mem.size()) {
+                                    shared_mem[idx] = v;
+                                }
+                            } else if (op == GpuIrOp::BitReverseU32) {
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    write_dst_u32(tid, in, c, ir_bit_reverse_u32(read_src_u32(tid, in, 0u, c)));
+                                }
+                            } else if (op == GpuIrOp::UnpackF16x2) {
+                                const u32 packed = read_src_u32(tid, in, 0u, 0u);
+                                write_dst_f32(tid, in, 0u, ir_f16_to_f32(as<u16>(packed & 0xFFFFu)));
+                                write_dst_f32(tid, in, 1u, ir_f16_to_f32(as<u16>(packed >> 16u)));
+                            } else if (op == GpuIrOp::PackF16x2) {
+                                const f32 a = read_src_f32(tid, in, 0u, 0u);
+                                const f32 b = (in.src[1] != kGpuIrNoReg) ? read_src_f32(tid, in, 1u, 0u)
+                                                                         : read_src_f32(tid, in, 0u, 1u);
+                                const u32 packed = as<u32>(ir_f32_to_f16(a)) | (as<u32>(ir_f32_to_f16(b)) << 16u);
+                                write_dst_u32(tid, in, 0u, packed);
+                            } else if (op == GpuIrOp::IDot4S8) {
+                                const u32 a = read_src_u32(tid, in, 0u, 0u);
+                                const u32 b = read_src_u32(tid, in, 1u, 0u);
+                                i32 acc = (in.src[2] != kGpuIrNoReg) ? read_src_i32(tid, in, 2u, 0u) : 0;
+                                for (u32 k = 0u; k < 4u; ++k) {
+                                    const i32 sa = as<i32>(as<i8>((a >> (k * 8u)) & 0xFFu));
+                                    const i32 sb = as<i32>(as<i8>((b >> (k * 8u)) & 0xFFu));
+                                    acc += sa * sb;
+                                }
+                                write_dst_u32(tid, in, 0u, keel::bit_cast<u32>(acc));
+                            } else if (op == GpuIrOp::F2D) {
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    write_dst_f64(tid, in, c, as<f64>(read_src_f32(tid, in, 0u, c)));
+                                }
+                            } else if (op == GpuIrOp::D2F) {
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    write_dst_f32(tid, in, c, as<f32>(read_src_f64(tid, in, 0u, c)));
+                                }
+                            } else if (op == GpuIrOp::Add || op == GpuIrOp::Sub || op == GpuIrOp::Mul ||
+                                       op == GpuIrOp::Div || op == GpuIrOp::Fma || op == GpuIrOp::Neg ||
+                                       op == GpuIrOp::Abs || op == GpuIrOp::Min || op == GpuIrOp::Max ||
+                                       op == GpuIrOp::Sqrt || op == GpuIrOp::Rsq || op == GpuIrOp::Rcp) {
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    if (is_f64) {
+                                        const f64 a = read_src_f64(tid, in, 0u, c);
+                                        const f64 b = read_src_f64(tid, in, 1u, c);
+                                        f64 r = 0.0;
+                                        if (op == GpuIrOp::Add) r = a + b;
+                                        else if (op == GpuIrOp::Sub) r = a - b;
+                                        else if (op == GpuIrOp::Mul) r = a * b;
+                                        else if (op == GpuIrOp::Div) r = (b != 0.0) ? (a / b) : 0.0;
+                                        else if (op == GpuIrOp::Fma) r = ir_fma_f64(a, b, read_src_f64(tid, in, 2u, c));
+                                        else if (op == GpuIrOp::Neg) r = -a;
+                                        else if (op == GpuIrOp::Abs) r = (a < 0.0) ? -a : a;
+                                        else if (op == GpuIrOp::Min) r = (a < b) ? a : b;
+                                        else if (op == GpuIrOp::Max) r = (a > b) ? a : b;
+                                        else if (op == GpuIrOp::Sqrt) r = ir_sqrt_f64(a);
+                                        else if (op == GpuIrOp::Rsq) { const f64 s = ir_sqrt_f64(a); r = (s != 0.0) ? (1.0 / s) : 0.0; }
+                                        else if (op == GpuIrOp::Rcp) r = (a != 0.0) ? (1.0 / a) : 0.0;
+                                        write_dst_f64(tid, in, c, r);
+                                    } else {
+                                        const f32 a = read_src_f32(tid, in, 0u, c);
+                                        const f32 b = read_src_f32(tid, in, 1u, c);
+                                        f32 r = 0.0f;
+                                        if (op == GpuIrOp::Add) r = a + b;
+                                        else if (op == GpuIrOp::Sub) r = a - b;
+                                        else if (op == GpuIrOp::Mul) r = a * b;
+                                        else if (op == GpuIrOp::Div) r = (b != 0.0f) ? (a / b) : 0.0f;
+                                        else if (op == GpuIrOp::Fma) r = ir_fma_f32(a, b, read_src_f32(tid, in, 2u, c));
+                                        else if (op == GpuIrOp::Neg) r = -a;
+                                        else if (op == GpuIrOp::Abs) r = (a < 0.0f) ? -a : a;
+                                        else if (op == GpuIrOp::Min) r = (a < b) ? a : b;
+                                        else if (op == GpuIrOp::Max) r = (a > b) ? a : b;
+                                        else if (op == GpuIrOp::Sqrt) r = ir_sqrt_f32(a);
+                                        else if (op == GpuIrOp::Rsq) { const f32 s = ir_sqrt_f32(a); r = (s != 0.0f) ? (1.0f / s) : 0.0f; }
+                                        else if (op == GpuIrOp::Rcp) r = (a != 0.0f) ? (1.0f / a) : 0.0f;
+                                        write_dst_f32(tid, in, c, r);
+                                    }
+                                }
+                            } else if (op == GpuIrOp::IAdd || op == GpuIrOp::ISub || op == GpuIrOp::IMul ||
+                                       op == GpuIrOp::IDiv || op == GpuIrOp::IMod || op == GpuIrOp::INeg ||
+                                       op == GpuIrOp::BitAnd || op == GpuIrOp::BitOr || op == GpuIrOp::BitXor ||
+                                       op == GpuIrOp::Shl || op == GpuIrOp::Shr) {
+                                const bool is_unsigned = (in.type.base == GpuIrBase::UInt);
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    const u32 ua = read_src_u32(tid, in, 0u, c);
+                                    const u32 ub = read_src_u32(tid, in, 1u, c);
+                                    u32 r = 0u;
+                                    if (op == GpuIrOp::IAdd) r = ua + ub;
+                                    else if (op == GpuIrOp::ISub) r = ua - ub;
+                                    else if (op == GpuIrOp::IMul) r = ua * ub;
+                                    else if (op == GpuIrOp::IDiv) {
+                                        if (ub == 0u) r = 0u;
+                                        else if (is_unsigned) r = ua / ub;
+                                        else r = keel::bit_cast<u32>(keel::bit_cast<i32>(ua) / keel::bit_cast<i32>(ub));
+                                    } else if (op == GpuIrOp::IMod) {
+                                        if (ub == 0u) r = 0u;
+                                        else if (is_unsigned) r = ua % ub;
+                                        else r = keel::bit_cast<u32>(keel::bit_cast<i32>(ua) % keel::bit_cast<i32>(ub));
+                                    } else if (op == GpuIrOp::INeg) r = 0u - ua;
+                                    else if (op == GpuIrOp::BitAnd) r = ua & ub;
+                                    else if (op == GpuIrOp::BitOr) r = ua | ub;
+                                    else if (op == GpuIrOp::BitXor) r = ua ^ ub;
+                                    else if (op == GpuIrOp::Shl) r = ua << (ub & 31u);
+                                    else if (op == GpuIrOp::Shr) {
+                                        if (is_unsigned) r = ua >> (ub & 31u);
+                                        else r = keel::bit_cast<u32>(keel::bit_cast<i32>(ua) >> (ub & 31u));
+                                    }
+                                    write_dst_u32(tid, in, c, r);
+                                }
+                            } else if (op == GpuIrOp::CmpEq || op == GpuIrOp::CmpNe || op == GpuIrOp::CmpLt ||
+                                       op == GpuIrOp::CmpLe || op == GpuIrOp::CmpGt || op == GpuIrOp::CmpGe) {
+                                const GpuIrBase sb = (in.src[0] != kGpuIrNoReg && as<usize>(in.src[0]) < n_vregs)
+                                                         ? mod.vreg_types[in.src[0]].base
+                                                         : GpuIrBase::Int;
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    bool res_b = false;
+                                    if (sb == GpuIrBase::Float64) {
+                                        const f64 a = read_src_f64(tid, in, 0u, c);
+                                        const f64 b = read_src_f64(tid, in, 1u, c);
+                                        if (op == GpuIrOp::CmpEq) res_b = (a == b);
+                                        else if (op == GpuIrOp::CmpNe) res_b = (a != b);
+                                        else if (op == GpuIrOp::CmpLt) res_b = (a < b);
+                                        else if (op == GpuIrOp::CmpLe) res_b = (a <= b);
+                                        else if (op == GpuIrOp::CmpGt) res_b = (a > b);
+                                        else res_b = (a >= b);
+                                    } else if (sb == GpuIrBase::Float) {
+                                        const f32 a = read_src_f32(tid, in, 0u, c);
+                                        const f32 b = read_src_f32(tid, in, 1u, c);
+                                        if (op == GpuIrOp::CmpEq) res_b = (a == b);
+                                        else if (op == GpuIrOp::CmpNe) res_b = (a != b);
+                                        else if (op == GpuIrOp::CmpLt) res_b = (a < b);
+                                        else if (op == GpuIrOp::CmpLe) res_b = (a <= b);
+                                        else if (op == GpuIrOp::CmpGt) res_b = (a > b);
+                                        else res_b = (a >= b);
+                                    } else if (sb == GpuIrBase::UInt) {
+                                        const u32 a = read_src_u32(tid, in, 0u, c);
+                                        const u32 b = read_src_u32(tid, in, 1u, c);
+                                        if (op == GpuIrOp::CmpEq) res_b = (a == b);
+                                        else if (op == GpuIrOp::CmpNe) res_b = (a != b);
+                                        else if (op == GpuIrOp::CmpLt) res_b = (a < b);
+                                        else if (op == GpuIrOp::CmpLe) res_b = (a <= b);
+                                        else if (op == GpuIrOp::CmpGt) res_b = (a > b);
+                                        else res_b = (a >= b);
+                                    } else {
+                                        const i32 a = read_src_i32(tid, in, 0u, c);
+                                        const i32 b = read_src_i32(tid, in, 1u, c);
+                                        if (op == GpuIrOp::CmpEq) res_b = (a == b);
+                                        else if (op == GpuIrOp::CmpNe) res_b = (a != b);
+                                        else if (op == GpuIrOp::CmpLt) res_b = (a < b);
+                                        else if (op == GpuIrOp::CmpLe) res_b = (a <= b);
+                                        else if (op == GpuIrOp::CmpGt) res_b = (a > b);
+                                        else res_b = (a >= b);
+                                    }
+                                    write_dst_u32(tid, in, c, res_b ? 1u : 0u);
+                                }
+                            } else if (op == GpuIrOp::And || op == GpuIrOp::Or || op == GpuIrOp::Not) {
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    const bool a = (read_src_u32(tid, in, 0u, c) != 0u);
+                                    const bool b = (read_src_u32(tid, in, 1u, c) != 0u);
+                                    const bool r = (op == GpuIrOp::And) ? (a && b) : ((op == GpuIrOp::Or) ? (a || b) : (!a));
+                                    write_dst_u32(tid, in, c, r ? 1u : 0u);
+                                }
+                            } else if (op == GpuIrOp::Select) {
+                                for (u8 c = 0u; c < comps; ++c) {
+                                    const bool cond = (read_src_u32(tid, in, 0u, c) != 0u);
+                                    if (is_f64) write_dst_f64(tid, in, c, cond ? read_src_f64(tid, in, 1u, c) : read_src_f64(tid, in, 2u, c));
+                                    else write_dst_u32(tid, in, c, cond ? read_src_u32(tid, in, 1u, c) : read_src_u32(tid, in, 2u, c));
+                                }
+                            } else if (op == GpuIrOp::F2I) {
+                                for (u8 c = 0u; c < comps; ++c) write_dst_u32(tid, in, c, keel::bit_cast<u32>(as<i32>(read_src_f32(tid, in, 0u, c))));
+                            } else if (op == GpuIrOp::F2U) {
+                                for (u8 c = 0u; c < comps; ++c) write_dst_u32(tid, in, c, as<u32>(read_src_f32(tid, in, 0u, c)));
+                            } else if (op == GpuIrOp::I2F) {
+                                for (u8 c = 0u; c < comps; ++c) write_dst_f32(tid, in, c, as<f32>(read_src_i32(tid, in, 0u, c)));
+                            } else if (op == GpuIrOp::U2F) {
+                                for (u8 c = 0u; c < comps; ++c) write_dst_f32(tid, in, c, as<f32>(read_src_u32(tid, in, 0u, c)));
+                            }
+
+                            thread_pc[tid] = pc + 1u;
+                        }
+                        if (as<usize>(thread_pc[tid]) >= n_insts) {
+                            thread_done[tid] = true;
+                        }
+                    }
+
+                    // Execute collective barrier / subgroup ops across paused threads in lockstep.
+                    for (u32 warp_base = 0u; warp_base < wg_threads; warp_base += warp_sz) {
+                        const u32 warp_end = (warp_base + warp_sz < wg_threads) ? (warp_base + warp_sz) : wg_threads;
+                        // Snapshot subgroup inputs before writing any thread's destination register!
+                        f64 snap_f64[64]{};
+                        f32 snap_f32[64]{};
+                        u32 snap_u32[64]{};
+                        u32 snap_mask[64]{};
+                        bool snap_active[64]{};
+                        GpuIrOp warp_op = GpuIrOp::Nop;
+                        u32 warp_pc = 0u;
+                        for (u32 t = warp_base; t < warp_end && (t - warp_base) < 64u; ++t) {
+                            const u32 idx = t - warp_base;
+                            if (thread_done[t] || as<usize>(thread_pc[t]) >= n_insts) continue;
+                            const GpuIrInst& wi = mod.insts[thread_pc[t]];
+                            if (wi.op == GpuIrOp::SubgroupAddF32 || wi.op == GpuIrOp::SubgroupAddF64 ||
+                                wi.op == GpuIrOp::SubgroupMaxF32 || wi.op == GpuIrOp::SubgroupShuffleXor) {
+                                snap_active[idx] = true;
+                                warp_op = wi.op;
+                                warp_pc = thread_pc[t];
+                                if (wi.op == GpuIrOp::SubgroupAddF64) {
+                                    snap_f64[idx] = read_src_f64(t, wi, 0u, 0u);
+                                } else if (wi.op == GpuIrOp::SubgroupShuffleXor) {
+                                    snap_u32[idx] = read_src_u32(t, wi, 0u, 0u);
+                                    snap_f64[idx] = read_src_f64(t, wi, 0u, 0u);
+                                    snap_mask[idx] = read_src_u32(t, wi, 1u, 0u);
+                                } else {
+                                    snap_f32[idx] = read_src_f32(t, wi, 0u, 0u);
+                                }
+                            }
+                        }
+                        if (warp_op != GpuIrOp::Nop) {
+                            const GpuIrInst& wi = mod.insts[warp_pc];
+                            f32 sum_f32 = 0.0f;
+                            f64 sum_f64 = 0.0;
+                            f32 max_f32 = -3.402823466e+38f;
+                            bool have_any = false;
+                            for (u32 t = warp_base; t < warp_end && (t - warp_base) < 64u; ++t) {
+                                const u32 idx = t - warp_base;
+                                if (!snap_active[idx]) continue;
+                                sum_f32 += snap_f32[idx];
+                                sum_f64 += snap_f64[idx];
+                                if (!have_any || snap_f32[idx] > max_f32) {
+                                    max_f32 = snap_f32[idx];
+                                    have_any = true;
+                                }
+                            }
+                            for (u32 t = warp_base; t < warp_end && (t - warp_base) < 64u; ++t) {
+                                const u32 idx = t - warp_base;
+                                if (!snap_active[idx]) continue;
+                                if (warp_op == GpuIrOp::SubgroupAddF32) {
+                                    write_dst_f32(t, wi, 0u, sum_f32);
+                                } else if (warp_op == GpuIrOp::SubgroupAddF64) {
+                                    write_dst_f64(t, wi, 0u, sum_f64);
+                                } else if (warp_op == GpuIrOp::SubgroupMaxF32) {
+                                    write_dst_f32(t, wi, 0u, have_any ? max_f32 : 0.0f);
+                                } else if (warp_op == GpuIrOp::SubgroupShuffleXor) {
+                                    const u32 src_lane = idx ^ (snap_mask[idx] % warp_sz);
+                                    const u32 eff_lane = (warp_base + src_lane < warp_end && snap_active[src_lane]) ? src_lane : idx;
+                                    if (wi.type.base == GpuIrBase::Float64) write_dst_f64(t, wi, 0u, snap_f64[eff_lane]);
+                                    else write_dst_u32(t, wi, 0u, snap_u32[eff_lane]);
+                                }
+                                thread_pc[t] = warp_pc + 1u;
+                                if (as<usize>(thread_pc[t]) >= n_insts) thread_done[t] = true;
+                            }
+                        }
+                    }
+
+                    // Advance all threads parked on a WorkgroupBarrier together!
+                    for (u32 t = 0u; t < wg_threads; ++t) {
+                        if (!thread_done[t] && as<usize>(thread_pc[t]) < n_insts &&
+                            mod.insts[thread_pc[t]].op == GpuIrOp::WorkgroupBarrier) {
+                            ++thread_pc[t];
+                            if (as<usize>(thread_pc[t]) >= n_insts) thread_done[t] = true;
+                        }
+                    }
+                }
+            }
         }
     }
     return Error::ok();
